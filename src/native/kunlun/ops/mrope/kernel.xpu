@@ -1,0 +1,238 @@
+// Kunlun XPU Mrope: multimodal rotary embedding with per-pair axis section
+// selection — same math as the shared CUDA kernel. Positions carry 3 rows
+// (text/height/width); a single row degenerates to plain rope. All tensors
+// are top-level pointer parameters; scalars travel in a by-value block
+// (<128B, XTDK constraint). Index vectors are read through as1 typedefs.
+#include <cmath>
+#include "native/kunlun/kernel_commons.h"
+
+namespace infini::ops {
+namespace mrope_detail {
+
+typedef const long long __attribute__((address_space(1))) *fas1_i64c;
+typedef const int __attribute__((address_space(1))) *fas1_i32c;
+
+struct MropeArgs {  // by-value, MUST stay well under the XTDK ~128B
+  // argument-block limit — 32-bit strides/counters + one packed flag byte.
+  // (The 64-bit version of this struct measured 127B and had its tail
+  // zeroed on device: garbage pos indices faulted the cluster and
+  // xpu_wait() hung the stream.)
+  int q_os, k_os, q_is, k_is;
+  int cos_s, sin_s, p_pa;
+  unsigned int tokens;
+  unsigned int qheads, kheads, table_len;
+  unsigned int head, rot, st, sh, sw;
+  unsigned char flags;  // bit0 axes, bit1 interleaved, bit2 p_i64
+};
+
+template <int kTag>
+__global__ void MropeKernelEmpty(const MropeArgs a,
+    typename Dt<kTag>::Storage* qo, typename Dt<kTag>::Storage* ko,
+    const typename Dt<kTag>::Storage* q, const typename Dt<kTag>::Storage* k,
+    const typename Dt<kTag>::Storage* cos, const typename Dt<kTag>::Storage* sin,
+    const void* p) {
+  const unsigned long long tokens = a.tokens;
+  const unsigned int half = a.rot / 2;
+  for (unsigned long long token = cluster_id(); token < tokens;
+       token += cluster_num()) {
+    for (unsigned long long pair = core_id();
+         pair < (unsigned long long)(a.qheads + a.kheads) * half; pair += kCores) {
+      const bool is_q = pair < (unsigned long long)a.qheads * half;
+      const unsigned long long local = is_q ? pair : pair - (unsigned long long)a.qheads * half;
+      const unsigned long long i = local % half;
+      const unsigned long long h = local / half;
+      const unsigned int axis =
+          (a.flags & 2u)
+              ? (unsigned int)(i % 3 == 1 && i < a.sh * 3
+                                   ? 1
+                                   : (i % 3 == 2 && i < a.sw * 3 ? 2 : 0))
+              : (unsigned int)(i < a.st ? 0 : (i < a.st + a.sh ? 1 : 2));
+      const long long off = (a.flags & 1u)
+          ? (long long)(token + (unsigned long long)axis *
+                                   (unsigned long long)a.p_pa)
+          : (long long)token;
+      const long long raw = (a.flags & 4u)
+          ? (long long)((fas1_i64c)p)[off]
+          : (long long)((fas1_i32c)p)[off];
+      const unsigned long long pos =
+          (raw >= 0 && (unsigned long long)raw <
+                           (unsigned long long)a.table_len)
+              ? (unsigned long long)raw : 0;
+      const unsigned long long in_base =
+          token * (is_q ? a.q_is : a.k_is) + h * a.head;
+      const unsigned long long out_base =
+          token * (is_q ? a.q_os : a.k_os) + h * a.head;
+      const float c = Dt<kTag>::ToFloat(cos[pos * a.cos_s + i]);
+      const float s = Dt<kTag>::ToFloat(sin[pos * a.sin_s + i]);
+      if (a.flags & 2u) {  // interleaved: pairs at (2i, 2i+1)
+        if (is_q) {
+          const float x = Dt<kTag>::ToFloat(q[in_base + 2 * i]);
+          const float y = Dt<kTag>::ToFloat(q[in_base + 2 * i + 1]);
+          qo[out_base + 2 * i] = Dt<kTag>::FromFloat(x * c - y * s);
+          qo[out_base + 2 * i + 1] = Dt<kTag>::FromFloat(y * c + x * s);
+        } else {
+          const float x = Dt<kTag>::ToFloat(k[in_base + 2 * i]);
+          const float y = Dt<kTag>::ToFloat(k[in_base + 2 * i + 1]);
+          ko[out_base + 2 * i] = Dt<kTag>::FromFloat(x * c - y * s);
+          ko[out_base + 2 * i + 1] = Dt<kTag>::FromFloat(y * c + x * s);
+        }
+      } else {  // split-half: pairs at (i, i + half)
+        if (is_q) {
+          const float x = Dt<kTag>::ToFloat(q[in_base + i]);
+          const float y = Dt<kTag>::ToFloat(q[in_base + i + half]);
+          qo[out_base + i] = Dt<kTag>::FromFloat(x * c - y * s);
+          qo[out_base + i + half] = Dt<kTag>::FromFloat(y * c + x * s);
+        } else {
+          const float x = Dt<kTag>::ToFloat(k[in_base + i]);
+          const float y = Dt<kTag>::ToFloat(k[in_base + i + half]);
+          ko[out_base + i] = Dt<kTag>::FromFloat(x * c - y * s);
+          ko[out_base + i + half] = Dt<kTag>::FromFloat(y * c + x * s);
+        }
+      }
+    }
+    for (unsigned long long e = core_id();
+         e < (unsigned long long)a.kheads * a.head; e += kCores) {
+      ko[token * a.k_os + e] = k[token * a.k_is + e];
+    }
+     for (unsigned long long e = core_id();
+         e < (unsigned long long)(a.qheads + a.kheads) * a.head; e += kCores) {
+      if (e % a.head >= a.rot) {
+        if (e < (unsigned long long)a.qheads * a.head) {
+          qo[token * a.q_os + e] = q[token * a.q_is + e];
+        } else {
+          ko[token * a.k_os + e] = k[token * a.k_is + e];
+        }
+      }
+    }
+  }
+}
+
+template <int kTag>
+__global__ void MropeKernelFull(const MropeArgs a,
+    typename Dt<kTag>::Storage* qo, typename Dt<kTag>::Storage* ko,
+    const typename Dt<kTag>::Storage* q, const typename Dt<kTag>::Storage* k,
+    const typename Dt<kTag>::Storage* cos, const typename Dt<kTag>::Storage* sin,
+    const void* p) {
+  const unsigned int half = a.rot / 2;
+  const bool a_axes = a.flags & 1u;
+  const bool a_interleaved = a.flags & 2u;
+  const bool a_p_i64 = a.flags & 4u;
+  const unsigned long long tokens = a.tokens;
+  for (unsigned long long token = cluster_id(); token < tokens;
+       token += cluster_num()) {
+    for (unsigned long long pair = core_id();
+         pair < (a.qheads + a.kheads) * half; pair += kCores) {
+      const bool is_q = pair < a.qheads * half;
+      const unsigned long long local =
+          is_q ? pair : pair - a.qheads * half;
+      const unsigned long long heads = is_q ? a.qheads : a.kheads;
+      const unsigned long long i = local % half;
+      const unsigned long long h = local / half;
+      const unsigned int axis =
+          a_interleaved
+              ? (unsigned int)(i % 3 == 1 && i < a.sh * 3
+                                   ? 1
+                                   : (i % 3 == 2 && i < a.sw * 3 ? 2 : 0))
+              : (unsigned int)(i < a.st ? 0 : (i < a.st + a.sh ? 1 : 2));
+      const long long off =
+          a_axes ? (long long)(token + (unsigned long long)axis *
+                                          (unsigned long long)a.p_pa)
+                 : (long long)token;
+      long long raw = (long long)off;
+      const unsigned long long pos =
+          (raw >= 0 && (unsigned long long)raw <
+                           (unsigned long long)a.table_len)
+              ? (unsigned long long)raw
+              : 0;
+      const unsigned long long in_base =
+          token * (is_q ? a.q_is : a.k_is) + h * a.head;
+      const unsigned long long out_base =
+          token * (is_q ? a.q_os : a.k_os) + h * a.head;
+      const auto& in = is_q ? q : k;
+      auto& out = is_q ? qo : ko;
+      const float c =
+          Dt<kTag>::ToFloat(cos[pos * a.cos_s + i]);
+      const float s =
+          Dt<kTag>::ToFloat(sin[pos * a.sin_s + i]);
+      const float x = Dt<kTag>::ToFloat(in[in_base + i]);
+      const float y = Dt<kTag>::ToFloat(in[in_base + i + half]);
+      out[out_base + i] = Dt<kTag>::FromFloat(x * c - y * s);
+      out[out_base + i + half] = Dt<kTag>::FromFloat(y * c + x * s);
+    }
+    // passthrough the un-rotated tail (head > rot); rem == 0 means the
+    // whole head is rotated — skip (a rem of 0 would also divide by zero).
+    const unsigned long long rem = (unsigned long long)(a.head - a.rot);
+    if (rem > 0) {
+      for (unsigned long long t = core_id();
+           t < (a.qheads + a.kheads) * rem; t += kCores) {
+        const bool is_q = t < a.qheads * rem;
+        const unsigned long long local =
+            is_q ? t : t - a.qheads * rem;
+        const unsigned long long offset =
+            local / rem * a.head + a.rot + local % rem;
+        const auto& in = is_q ? q : k;
+        auto& out = is_q ? qo : ko;
+        const unsigned long long in_base =
+            token * (is_q ? a.q_is : a.k_is);
+        const unsigned long long out_base =
+            token * (is_q ? a.q_os : a.k_os);
+        out[out_base + offset] = in[in_base + offset];
+      }
+    }
+  }
+}
+
+}  // namespace mrope_detail
+
+namespace kunlun_launch {
+void LaunchMrope(int tag, void* qo, void* ko, const void* q, const void* k,
+                 const void* cos, const void* sin, const void* p,
+                 long long q_os, long long k_os, long long q_is, long long k_is,
+                 long long cos_s, long long sin_s, long long p_pa,
+                 unsigned long long tokens, unsigned long long qheads,
+                 unsigned long long kheads, unsigned long long table_len,
+                 unsigned int head, unsigned int rot, unsigned int st,
+                 unsigned int sh, unsigned int sw, bool axes, bool interleaved,
+                 bool p_i64, void* stream) {
+  if (tokens == 0) return;
+  auto* s = static_cast<XPUStream>(stream);
+  mrope_detail::MropeArgs a{};
+  a.q_os = (int)q_os; a.k_os = (int)k_os; a.q_is = (int)q_is;
+  a.k_is = (int)k_is;
+  a.cos_s = (int)cos_s; a.sin_s = (int)sin_s; a.p_pa = (int)p_pa;
+  a.tokens = (unsigned int)tokens;
+  a.qheads = (unsigned int)qheads; a.kheads = (unsigned int)kheads;
+  a.table_len = (unsigned int)table_len;
+  a.head = head; a.rot = rot; a.st = st; a.sh = sh; a.sw = sw;
+  a.flags = (unsigned char)((axes ? 1u : 0u) | (interleaved ? 2u : 0u) |
+                            (p_i64 ? 4u : 0u));
+  (void)tokens;  // grid is fixed at kClusters like every other Kunlun op
+  if (tag == kTagBF16) {
+    mrope_detail::MropeKernelEmpty<kTagBF16><<<kClusters, kCores, s>>>(
+        a, (::infini::ops::Dt<kTagBF16>::Storage*)qo,
+        (::infini::ops::Dt<kTagBF16>::Storage*)ko,
+        (const ::infini::ops::Dt<kTagBF16>::Storage*)q,
+        (const ::infini::ops::Dt<kTagBF16>::Storage*)k,
+        (const ::infini::ops::Dt<kTagBF16>::Storage*)cos,
+        (const ::infini::ops::Dt<kTagBF16>::Storage*)sin, p);
+  } else if (tag == kTagF16) {
+    mrope_detail::MropeKernelEmpty<kTagF16><<<kClusters, kCores, s>>>(
+        a, (::infini::ops::Dt<kTagF16>::Storage*)qo,
+        (::infini::ops::Dt<kTagF16>::Storage*)ko,
+        (const ::infini::ops::Dt<kTagF16>::Storage*)q,
+        (const ::infini::ops::Dt<kTagF16>::Storage*)k,
+        (const ::infini::ops::Dt<kTagF16>::Storage*)cos,
+        (const ::infini::ops::Dt<kTagF16>::Storage*)sin, p);
+  } else {
+    mrope_detail::MropeKernelEmpty<kTagF32><<<kClusters, kCores, s>>>(
+        a, (::infini::ops::Dt<kTagF32>::Storage*)qo,
+        (::infini::ops::Dt<kTagF32>::Storage*)ko,
+        (const ::infini::ops::Dt<kTagF32>::Storage*)q,
+        (const ::infini::ops::Dt<kTagF32>::Storage*)k,
+        (const ::infini::ops::Dt<kTagF32>::Storage*)cos,
+        (const ::infini::ops::Dt<kTagF32>::Storage*)sin, p);
+  }
+  // HUNT4: launcher-level wait removed
+}
+}  // namespace kunlun_launch
+}  // namespace infini::ops

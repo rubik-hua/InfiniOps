@@ -1,0 +1,81 @@
+// Kunlun XPU fused gated delta net gating. Same math as the CUDA backend:
+//   x = a[..] + dt_bias[h];  g = -exp(A_log[h]) * softplus_beta(x)
+//   beta_output = sigmoid(b[..])
+// One thread per element; a/b/A_log/dt_bias share the data dtype, g and
+// beta_output are always f32. Scalars/strides travel in a by-value arg
+// block (<128B, XTDK constraint) with int32 offsets; every tensor is a
+// top-level pointer parameter.
+#include <cmath>
+#include "native/kunlun/kernel_commons.h"
+
+namespace infini::ops {
+namespace gating_detail {
+
+struct GatingArgs {  // by-value, <128B: int32 offsets only
+  int a_b, a_s, a_h;   // a/b strides (batch, seq, hidden)
+  int total, hidden, seq;
+  float beta, threshold;
+};
+
+template <int kTag>
+__global__ void GatingKernel(const GatingArgs p,
+    const typename Dt<kTag>::Storage* A_log, const typename Dt<kTag>::Storage* a,
+    const typename Dt<kTag>::Storage* b, const typename Dt<kTag>::Storage* dt,
+    float* g, float* betao) {
+  const int linear = cluster_id() * kCores + core_id();
+  if (linear >= p.total) return;
+  const int h = linear % p.hidden;
+  const int s = (linear / p.hidden) % p.seq;
+  const int batch = linear / p.hidden / p.seq;
+  const int a_off = batch * p.a_b + s * p.a_s + h * p.a_h;
+  const float x = Dt<kTag>::ToFloat(a[a_off]) + Dt<kTag>::ToFloat(dt[h]);
+  const float bx = p.beta * x;
+  const float softplus =
+      bx <= p.threshold ? (log(1.0f + exp(bx)) / p.beta) : x;
+  g[linear] = -exp(Dt<kTag>::ToFloat(A_log[h])) * softplus;
+  const float bv = Dt<kTag>::ToFloat(b[a_off]);
+  const float z = exp(bv >= 0 ? -bv : bv);
+  betao[linear] = bv >= 0 ? 1.0f / (1.0f + z) : z / (1.0f + z);
+}
+
+}  // namespace gating_detail
+
+namespace kunlun_launch {
+void LaunchGating(int tag, void* g, void* betao, const void* A_log,
+                  const void* a, const void* b, const void* dt_bias, int a_b,
+                  int a_s, int a_h, int total, int hidden, int seq, float beta,
+                  float threshold, void* stream) {
+  if (total == 0) return;
+  auto* s = static_cast<XPUStream>(stream);
+  gating_detail::GatingArgs p{};
+  p.a_b = a_b; p.a_s = a_s; p.a_h = a_h;
+  p.total = total; p.hidden = hidden; p.seq = seq;
+  p.beta = beta; p.threshold = threshold;
+  const unsigned int grid =
+      (unsigned)((total + (int)kCores - 1) / (int)kCores);
+  if (tag == kTagBF16) {
+    gating_detail::GatingKernel<kTagBF16><<<grid, kCores, s>>>(
+        p, (const ::infini::ops::Dt<kTagBF16>::Storage*)A_log,
+        (const ::infini::ops::Dt<kTagBF16>::Storage*)a,
+        (const ::infini::ops::Dt<kTagBF16>::Storage*)b,
+        (const ::infini::ops::Dt<kTagBF16>::Storage*)dt_bias,
+        (float*)g, (float*)betao);
+  } else if (tag == kTagF16) {
+    gating_detail::GatingKernel<kTagF16><<<grid, kCores, s>>>(
+        p, (const ::infini::ops::Dt<kTagF16>::Storage*)A_log,
+        (const ::infini::ops::Dt<kTagF16>::Storage*)a,
+        (const ::infini::ops::Dt<kTagF16>::Storage*)b,
+        (const ::infini::ops::Dt<kTagF16>::Storage*)dt_bias,
+        (float*)g, (float*)betao);
+  } else {
+    gating_detail::GatingKernel<kTagF32><<<grid, kCores, s>>>(
+        p, (const ::infini::ops::Dt<kTagF32>::Storage*)A_log,
+        (const ::infini::ops::Dt<kTagF32>::Storage*)a,
+        (const ::infini::ops::Dt<kTagF32>::Storage*)b,
+        (const ::infini::ops::Dt<kTagF32>::Storage*)dt_bias,
+        (float*)g, (float*)betao);
+  }
+  xpu_wait(s);
+}
+}  // namespace kunlun_launch
+}  // namespace infini::ops

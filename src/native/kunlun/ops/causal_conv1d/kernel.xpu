@@ -1,0 +1,228 @@
+// Kunlun XPU causal conv1d (K4, state_len 3), one cluster row per
+// (request, channel). Same math as the CUDA backend: a 4-tap window mixes
+// 3 history slots from conv_state with the new tokens; the last 3 values
+// of each (request, channel) lane become the new state. cu_seqlens packing
+// is supported; slot indices address the conv-state pool. All tensors are
+// top-level pointer parameters and scalars/strides travel in a by-value
+// block (<128B, XTDK constraint) with int32 offsets.
+#include <cmath>
+#include "native/kunlun/kernel_commons.h"
+
+namespace infini::ops {
+namespace conv1d_detail {
+
+typedef const long long __attribute__((address_space(1))) *fas1_i64c;
+typedef const int __attribute__((address_space(1))) *fas1_i32c;
+
+constexpr unsigned int kRowClusters = 255;
+
+struct ConvArgs {  // by-value, <128B: int32 offsets only
+  int qkv_b, qkv_t, qkv_c;     // qkv/out strides (batch/token/channel)
+  int w_c, w_k;                // weight channel/tap strides
+  int st_p, st_c, st_t;        // state strides (pool, channel, slot)
+  int bias_c;                  // bias stride
+  int fs_p, fs_c, fs_t;        // final-state strides
+  int channels, tokens, requests, pool;
+  bool has_bias, packed;       // packed: cu_seqlens addressing
+  int cu_i64, init_i64, fin_i64;
+};
+
+#define SLOT_OF(idx, i64, i) \
+  ((i64) ? (int)((fas1_i64c)(idx))[(i)] : (int)((fas1_i32c)(idx))[(i)])
+
+template <int kTag>
+__global__ void CausalConvK4Kernel(const ConvArgs p,
+    const typename Dt<kTag>::Storage* qkv,
+    const typename Dt<kTag>::Storage* weight,
+    typename Dt<kTag>::Storage* state,
+    const typename Dt<kTag>::Storage* bias,
+    const void* cu_seqlens, const void* init_indices,
+    const void* final_indices, typename Dt<kTag>::Storage* out,
+    typename Dt<kTag>::Storage* final_state) {
+  // Grid: one row per (request, channel); cores split the channel loop
+  // inside a request row? No — a row is one (request, channel) lane; the
+  // whole lane runs on one core (sequential taps), rows fan out over the
+  // cluster grid.
+  for (int rc = cluster_id(); rc < p.requests * p.channels;
+       rc += cluster_num()) {
+    const int request = rc / p.channels;
+    const int channel = rc % p.channels;
+    int begin = 0, end = p.tokens;
+    int batch = request;
+    if (p.packed && cu_seqlens != nullptr) {
+      begin = SLOT_OF(cu_seqlens, p.cu_i64, request);
+      end = SLOT_OF(cu_seqlens, p.cu_i64, request + 1);
+      batch = 0;
+      if (begin < 0 || end < begin || end > p.tokens) continue;
+    }
+    const int read = init_indices != nullptr
+        ? SLOT_OF(init_indices, p.init_i64, request) : request;
+    if (read < 0 || read >= p.pool) continue;
+    const long long st_base = (long long)read * p.st_p +
+                              (long long)channel * p.st_c;
+    const long long w_base = (long long)channel * p.w_c;
+    const long long qkv_ch = (long long)batch * p.qkv_b +
+                             (long long)channel * p.qkv_c;
+    const long long out_ch = (long long)batch * p.qkv_b +
+                             (long long)channel * p.qkv_c;
+    // Snapshot the initial state into registers before any store can touch
+    // the same slot (in-place update, read slot == write slot, races the
+    // trailing-state commit otherwise).
+    float st_hist[3];
+    for (int k = 0; k < 3; ++k) {
+      st_hist[k] = Dt<kTag>::ToFloat(state[st_base + (long long)k * p.st_t]);
+    }
+    float new_state[3];
+    for (int k = 0; k < 3; ++k) {
+      const long long pos = (long long)end - 3 + k;
+      new_state[k] =
+          pos < begin
+              ? st_hist[pos - begin + 3]
+              : Dt<kTag>::ToFloat(qkv[qkv_ch + pos * p.qkv_t]);
+    }
+    for (int t = begin; t < end; ++t) {
+      float acc = 0.0f;
+      // 4-tap window: positions t-3..t; history (t-3..t-1) from state.
+      for (int k = 0; k < 4; ++k) {
+        const long long pos = (long long)t - 3 + k;
+        float hist;
+        if (pos < begin) {
+          hist = st_hist[pos - begin + 3];
+        } else {
+          hist = Dt<kTag>::ToFloat(
+              qkv[qkv_ch + (long long)pos * p.qkv_t]);
+        }
+        acc += Dt<kTag>::ToFloat(weight[w_base + (long long)k * p.w_k]) * hist;
+      }
+      if (p.has_bias)
+        acc += Dt<kTag>::ToFloat(bias[(long long)channel * p.bias_c]);
+      out[out_ch + (long long)t * p.qkv_t] = Dt<kTag>::FromFloat(acc);
+    }
+  }
+}
+
+// Separate commit kernel: runs after the main kernel in stream order, so
+// writing the updated state can never race another lane's state reads
+// (in-place update, read slot == write slot). One lane per channel.
+template <int kTag>
+__global__ void ConvStateCommitKernel(const ConvArgs p,
+    typename Dt<kTag>::Storage* state,
+    const typename Dt<kTag>::Storage* qkv, const void* cu_seqlens,
+    const void* final_indices, typename Dt<kTag>::Storage* final_state) {
+  for (int rc = cluster_id(); rc < p.requests * p.channels;
+       rc += cluster_num()) {
+    const int request = rc / p.channels;
+    const int channel = rc % p.channels;
+    int begin = 0, end = p.tokens;
+    if (p.packed && cu_seqlens != nullptr) {
+      begin = SLOT_OF(cu_seqlens, p.cu_i64, request);
+      end = SLOT_OF(cu_seqlens, p.cu_i64, request + 1);
+      if (begin < 0 || end < begin || end > p.tokens) continue;
+    }
+    const bool indexed = final_indices != nullptr;
+    const int write = indexed ? SLOT_OF(final_indices, p.fin_i64, request)
+                              : request;
+    if (write < 0 || write >= p.pool) continue;
+    __attribute__((address_space(1))) typename Dt<kTag>::Storage* target =
+        indexed ? state : final_state;
+    const long long fs_base = indexed
+        ? (long long)write * p.st_p + (long long)channel * p.st_c
+        : (long long)write * p.fs_p + (long long)channel * p.fs_c;
+    const long long fs_t = indexed ? p.st_t : p.fs_t;
+    const int batch = (p.packed && cu_seqlens != nullptr) ? 0 : request;
+    const long long qkv_ch = (long long)batch * p.qkv_b +
+                             (long long)channel * p.qkv_c;
+    for (int k = 0; k < 3; ++k) {
+      const long long pos = (long long)end - 3 + k;
+      float hist;
+      if (pos < begin) {
+        // short request: the trailing window still reaches into the OLD
+        // state — snapshot it before the main kernel overwrote the slot.
+        // The main kernel already wrote the committed values for pos>=begin,
+        // and for pos<begin the old state row is untouched by any lane with
+        // the same write slot, so reading it here is safe.
+        hist = Dt<kTag>::ToFloat(state[fs_base + (long long)(pos - begin + 3) * fs_t]);
+      } else {
+        hist = Dt<kTag>::ToFloat(qkv[qkv_ch + pos * p.qkv_t]);
+      }
+      target[fs_base + (long long)k * fs_t] = Dt<kTag>::FromFloat(hist);
+    }
+  }
+}
+
+}  // namespace conv1d_detail
+
+namespace kunlun_launch {
+void LaunchCausalConvK4(int tag, void* out, void* final_state, void* state,
+                        const void* qkv, const void* weight, const void* bias,
+                        const void* cu_seqlens, const void* init_indices,
+                        const void* final_indices, const int* strides,
+                        long long init_k_stride, long long final_k_stride,
+                        bool cu_i64, bool init_i64, bool fin_i64, bool packed,
+                        int channels, int tokens, int requests, int pool,
+                        void* stream) {
+  if (requests == 0 || channels == 0) return;
+  auto* s = static_cast<XPUStream>(stream);
+  conv1d_detail::ConvArgs p{};
+  p.qkv_b = strides[0]; p.qkv_t = strides[1]; p.qkv_c = strides[2];
+  p.w_c = strides[3]; p.w_k = strides[5];
+  p.st_p = strides[6]; p.st_c = strides[7]; p.st_t = strides[8];
+  p.bias_c = strides[9];
+  p.fs_p = strides[12]; p.fs_c = strides[13]; p.fs_t = strides[14];
+  p.channels = channels; p.tokens = tokens; p.requests = requests;
+  p.pool = pool;
+  p.has_bias = bias != nullptr;
+  p.packed = packed;
+  p.cu_i64 = cu_i64; p.init_i64 = init_i64; p.fin_i64 = fin_i64;
+  const unsigned total_rows = (unsigned)(requests * channels);
+  const unsigned grid =
+      total_rows < conv1d_detail::kRowClusters ? total_rows
+                                            : conv1d_detail::kRowClusters;
+  const unsigned commit_grid = (unsigned)channels < kCores ? (unsigned)channels : kCores;
+  if (tag == kTagBF16) {
+    conv1d_detail::CausalConvK4Kernel<kTagBF16><<<grid, kCores, s>>>(
+        p, (const ::infini::ops::Dt<kTagBF16>::Storage*)qkv,
+        (const ::infini::ops::Dt<kTagBF16>::Storage*)weight,
+        (::infini::ops::Dt<kTagBF16>::Storage*)state,
+        (const ::infini::ops::Dt<kTagBF16>::Storage*)bias,
+        cu_seqlens, init_indices, final_indices,
+        (::infini::ops::Dt<kTagBF16>::Storage*)out,
+        (::infini::ops::Dt<kTagBF16>::Storage*)final_state);
+    conv1d_detail::ConvStateCommitKernel<kTagBF16><<<commit_grid, 1, s>>>(
+        p, (::infini::ops::Dt<kTagBF16>::Storage*)state,
+        (const ::infini::ops::Dt<kTagBF16>::Storage*)qkv,
+        cu_seqlens, final_indices,
+        (::infini::ops::Dt<kTagBF16>::Storage*)final_state);
+  } else if (tag == kTagF16) {
+    conv1d_detail::CausalConvK4Kernel<kTagF16><<<grid, kCores, s>>>(
+        p, (const ::infini::ops::Dt<kTagF16>::Storage*)qkv,
+        (const ::infini::ops::Dt<kTagF16>::Storage*)weight,
+        (::infini::ops::Dt<kTagF16>::Storage*)state,
+        (const ::infini::ops::Dt<kTagF16>::Storage*)bias,
+        cu_seqlens, init_indices, final_indices,
+        (::infini::ops::Dt<kTagF16>::Storage*)out,
+        (::infini::ops::Dt<kTagF16>::Storage*)final_state);
+    conv1d_detail::ConvStateCommitKernel<kTagF16><<<commit_grid, 1, s>>>(
+        p, (::infini::ops::Dt<kTagF16>::Storage*)state,
+        (const ::infini::ops::Dt<kTagF16>::Storage*)qkv,
+        cu_seqlens, final_indices,
+        (::infini::ops::Dt<kTagF16>::Storage*)final_state);
+  } else {
+    conv1d_detail::CausalConvK4Kernel<kTagF32><<<grid, kCores, s>>>(
+        p, (const ::infini::ops::Dt<kTagF32>::Storage*)qkv,
+        (const ::infini::ops::Dt<kTagF32>::Storage*)weight,
+        (::infini::ops::Dt<kTagF32>::Storage*)state,
+        (const ::infini::ops::Dt<kTagF32>::Storage*)bias,
+        cu_seqlens, init_indices, final_indices,
+        (::infini::ops::Dt<kTagF32>::Storage*)out,
+        (::infini::ops::Dt<kTagF32>::Storage*)final_state);
+    conv1d_detail::ConvStateCommitKernel<kTagF32><<<commit_grid, 1, s>>>(
+        p, (::infini::ops::Dt<kTagF32>::Storage*)state,
+        (const ::infini::ops::Dt<kTagF32>::Storage*)qkv,
+        cu_seqlens, final_indices,
+        (::infini::ops::Dt<kTagF32>::Storage*)final_state);
+  }
+  xpu_wait(s);
+}
+}  // namespace kunlun_launch
+}  // namespace infini::ops

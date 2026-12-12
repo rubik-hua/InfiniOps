@@ -1,0 +1,333 @@
+// Kunlun XPU single-token (decode) gated delta rule, split into two device
+// kernels. XTDK constraints this design works around (all calibrated on the
+// P800):
+//   - by-value kernel parameters beyond ~128B silently corrupt trailing
+//     fields, so the stride table travels in a device block;
+//   - indirection through a struct-pointer parameter does NOT reach tensor
+//     memory (writes vanish, no fault), so every tensor travels as its own
+//     top-level pointer parameter — a block-resident scalar and a top-level
+//     pointer are both reliable;
+//   - a kernel whose fat binary exceeds ~8KB is silently refused at launch
+//     (the monolithic 10.2KB build never executed), so the math is split:
+//     K1 stages q_hat/k_hat/gates, K2 applies the delta rule per dim.
+//
+// Math per (batch b, value head hv, value dim d) — T = 1 (decode):
+//   k_hat = l2norm(k);  q_hat = l2norm(q) * rsqrt(Dk)
+//   decay = exp(g);     beta_t = beta
+//   hq = decay * Σ_j state[d,j]*q_hat[j];  kv = decay * Σ_j state[d,j]*k_hat[j]
+//   delta = (v[d] - kv) * beta_t;          kq = Σ_j k_hat[j]*q_hat[j]
+//   out[d] = hq + delta * kq;
+//   final_state[d,j] = state[d,j]*decay + delta*k_hat[j]
+#include <cmath>
+#include <cstdio>
+#include "native/kunlun/kernel_commons.h"
+
+namespace infini::ops {
+
+namespace gdn_detail {
+
+constexpr unsigned int kRowClusters = 255;
+
+// Scalars + strides only (no tensor pointers).
+struct GdnMeta {
+  const void *initial_indices, *final_indices;
+  int strides[30];
+  long long initial_k_stride, final_k_stride;
+  bool initial_i64, final_i64, norm, indexed;
+  int pool, Hk, Hv, ratio, Dk, Dv, Hv_rows;
+};
+
+#define S3(m, tensor, axis) ((long long)(m).strides[(tensor) * 3 + (axis)])
+
+#define AS1F16(expr) ((const unsigned short __attribute__((address_space(1)))*)(expr))
+#define AS1U16(expr) ((unsigned short __attribute__((address_space(1)))*)(expr))
+#define AS1F32c(expr) ((const float __attribute__((address_space(1)))*)(expr))
+#define AS1F32(expr) ((float __attribute__((address_space(1)))*)(expr))
+#define AS1I64c(expr) ((const long long __attribute__((address_space(1)))*)(expr))
+#define AS1I32c(expr) ((const int __attribute__((address_space(1)))*)(expr))
+
+typedef float __attribute__((address_space(1))) *fas1_float;
+typedef const long long __attribute__((address_space(1))) *fas1_i64c;
+typedef const int __attribute__((address_space(1))) *fas1_i32c;
+
+// ---- K1: stage q_hat/k_hat + decay/beta; grid over B*Hk rows ----
+struct K1Args {  // by-value, <128B (XTDK constraint)
+  int q_b, q_h;          // q/k batch & head strides
+  int g_b, g_h;          // g/beta batch & head strides
+  int B, Hk, Hv, Dk;
+  bool norm;
+};
+template <int kTag, int kGateTag>
+__global__ void GdnStageK2(const K1Args a,
+    const typename Dt<kTag>::Storage* q, const typename Dt<kTag>::Storage* k,
+    const typename Dt<kGateTag>::Storage* g,
+    const typename Dt<kGateTag>::Storage* beta,
+    float* scratch, float* gates) {
+  const int B = a.B;
+  const auto* q_t = q;
+  const auto* k_t = k;
+  fas1_float q_hat_base = (fas1_float)scratch;
+  for (int row = cluster_id(); row < B * a.Hk; row += cluster_num()) {
+    const int b = row / a.Hk;
+    const int kh = row % a.Hk;
+    const long long q_base =
+        (long long)b * a.q_b + (long long)kh * a.q_h;
+    const long long k_base =
+        (long long)b * a.q_b + (long long)kh * a.q_h;
+    fas1_float q_hat = q_hat_base + (long long)row * 2 * a.Dk;
+    fas1_float k_hat = q_hat + a.Dk;
+
+    __shared__ float red[kCores];
+    float q_sq = 0.0f, k_sq = 0.0f;
+    for (int d = core_id(); d < a.Dk; d += kCores) {
+      const float qv = Dt<kTag>::ToFloat(q_t[q_base + d]);
+      const float kv = Dt<kTag>::ToFloat(k_t[k_base + d]);
+      q_hat[d] = qv;
+      k_hat[d] = kv;
+      q_sq += qv * qv;
+      k_sq += kv * kv;
+    }
+    red[core_id()] = q_sq;
+    sync_cluster();
+    if (core_id() == 0) {
+      float s = red[0];
+      for (int i = 1; i < kCores; ++i) s += red[i];
+      red[0] = s;
+    }
+    sync_cluster();
+    const float q_sum = red[0];
+    red[core_id()] = k_sq;
+    sync_cluster();
+    if (core_id() == 0) {
+      float s = red[0];
+      for (int i = 1; i < kCores; ++i) s += red[i];
+      red[0] = s;
+    }
+    sync_cluster();
+    const float k_sum = red[0];
+
+    const float q_scale =
+        a.norm ? rsqrt(q_sum + 1e-6f) * rsqrt((float)a.Dk)
+               : rsqrt((float)a.Dk);
+    const float k_scale = a.norm ? rsqrt(k_sum + 1e-6f) : 1.0f;
+    for (int d = core_id(); d < a.Dk; d += kCores) {
+      q_hat[d] *= q_scale;
+      k_hat[d] *= k_scale;
+    }
+    sync_cluster();
+
+    if (core_id() == 0) {
+      const auto* g_t = g;
+      const auto* beta_t = beta;
+      fas1_float gates_f = (fas1_float)gates;
+      for (int h = kh * (a.Hv / a.Hk); h < (kh + 1) * (a.Hv / a.Hk); ++h) {
+        const long long g_base =
+            (long long)b * a.g_b + (long long)h * a.g_h;
+        const long long b_base = g_base;
+        gates_f[(long long)(b * a.Hv + h) * 2] =
+            exp(Dt<kGateTag>::ToFloat(g_t[g_base]));
+        gates_f[(long long)(b * a.Hv + h) * 2 + 1] =
+            Dt<kGateTag>::ToFloat(beta_t[b_base]);
+      }
+    }
+    sync_cluster();
+  }
+}
+
+// ---- K2: per-(batch, hv, d) delta rule; rows independent, no cluster sync ----
+struct K2Args {  // by-value, <128B (XTDK constraint): int32 offsets only
+  int v_b, v_h;        // v/out batch & head strides
+  int s_b, s_h, s_d;   // state batch/head/dim strides
+  int state_k;         // state innermost (k) stride
+  int fs_b, fs_h, fs_d, fs_k;  // final-state strides (may alias state)
+  int B, Hv, Hk, Dk, Dv, Hv_rows;
+  bool indexed;
+  int init_idx_i64, final_idx_i64;  // index dtype flags
+};
+template <int kTag>
+__global__ void GdnApplyK2(const K2Args a,
+    const typename Dt<kTag>::Storage* v, typename Dt<kTag>::Storage* out,
+    const typename Dt<kTag>::Storage* initial_state,
+    typename Dt<kTag>::Storage* final_state,
+    const float* scratch, const float* gates,
+    const void* init_indices, const void* final_indices) {
+  fas1_float scratch_f = (fas1_float)scratch;
+  fas1_float gates_f = (fas1_float)gates;
+  const auto* v_t = v;
+  auto* out_t = out;
+  const auto* state_t = initial_state;
+  auto* fs_t = final_state;
+
+  for (unsigned row = cluster_id(); row < (unsigned)a.Hv_rows;
+       row += cluster_num()) {
+    const int b = row / (unsigned)a.Hv;
+    const int hv = row % (unsigned)a.Hv;
+    const int kh = hv / (a.Hv / a.Hk);
+    const fas1_float q_hat =
+        scratch_f + (long long)(b * a.Hk + kh) * 2 * a.Dk;
+    const fas1_float k_hat = q_hat + a.Dk;
+    const float decay = gates_f[(long long)row * 2];
+    const float beta_t = gates_f[(long long)row * 2 + 1];
+
+    const long long v_base =
+        (long long)b * a.v_b + (long long)hv * a.v_h;
+    const long long out_base = v_base;
+    const int slot_b = a.indexed && init_indices != nullptr
+        ? (a.init_idx_i64 ? (int)((fas1_i64c)init_indices)[b]
+                          : (int)((fas1_i32c)init_indices)[b])
+        : b;
+    const long long init_base =
+        (long long)slot_b * a.s_b + (long long)hv * a.s_h;
+    const bool in_place = (fs_t == state_t);
+    long long fs_base, fs_d, fs_k;
+    if (a.indexed && final_indices != nullptr) {
+      const int fslot = a.final_idx_i64
+          ? (int)((fas1_i64c)final_indices)[b]
+          : (int)((fas1_i32c)final_indices)[b];
+      fs_base = (long long)fslot * a.s_b + (long long)hv * a.s_h;
+      fs_d = a.s_d; fs_k = a.state_k;
+    } else if (in_place) {
+      fs_base = init_base; fs_d = a.s_d; fs_k = a.state_k;
+    } else {
+      fs_base = (long long)b * a.fs_b + (long long)hv * a.fs_h;
+      fs_d = a.fs_d; fs_k = a.fs_k;
+    }
+
+    for (int d = core_id(); d < a.Dv; d += kCores) {
+      float hq = 0.0f, kvv = 0.0f, kq = 0.0f;
+      for (int j = 0; j < a.Dk; ++j) {
+        const float sh = Dt<kTag>::ToFloat(
+            state_t[init_base + (long long)d * a.s_d +
+                    (long long)j * a.state_k]) * decay;
+        hq += sh * q_hat[j];
+        kvv += sh * k_hat[j];
+        kq += k_hat[j] * q_hat[j];
+      }
+      const float delta = (Dt<kTag>::ToFloat(v_t[v_base + d]) - kvv) * beta_t;
+      out_t[out_base + d] = Dt<kTag>::FromFloat(hq + delta * kq);
+      for (int j = 0; j < a.Dk; ++j) {
+        const float sh = Dt<kTag>::ToFloat(
+            state_t[init_base + (long long)d * a.s_d +
+                    (long long)j * a.state_k]) * decay;
+        fs_t[fs_base + (long long)d * fs_d + (long long)j * fs_k] =
+            Dt<kTag>::FromFloat(sh + delta * k_hat[j]);
+      }
+    }
+  }
+}
+
+}  // namespace gdn_detail
+
+namespace gdn_smoke {
+__global__ void SmokeWrite(float* out) {
+  for (int i = cluster_id() * 64 + core_id(); i < 64; i += cluster_num() * 64)
+    out[i] = 77.0f;
+}
+}  // namespace gdn_smoke
+
+namespace kunlun_launch {
+void LaunchRecurrentGdn(int tag, int gate_tag, void* out, void* initial_state,
+                        void* final_state, const void* q, const void* k,
+                        const void* v, const void* g, const void* beta,
+                        const void* initial_indices, const void* final_indices,
+                        const int* strides, long long initial_k_stride,
+                        long long final_k_stride, bool initial_i64,
+                        bool final_i64, bool norm, bool indexed, int pool,
+                        int Hk, int ratio, int Dk, int Dv, int Hv_rows,
+                        void* stream) {
+  if (Hv_rows == 0) return;
+  auto* s = static_cast<XPUStream>(stream);
+  const int Hv = Hk * ratio;
+  const int B = (int)((unsigned)Hv_rows / (unsigned)Hv);
+
+  gdn_detail::K1Args a1{};
+  // q/k share geometry; by construction the wrapper guarantees the wrapper
+  // strides arrive in `strides` (slot t, first-3 strides of tensor t).
+  a1.q_b = strides[0 * 3 + 0]; a1.q_h = strides[0 * 3 + 2];
+  a1.g_b = strides[3 * 3 + 0]; a1.g_h = strides[3 * 3 + 2];
+  a1.B = B; a1.Hk = Hk; a1.Hv = Hv; a1.Dk = Dk; a1.norm = norm;
+
+  gdn_detail::K2Args a2{};
+  a2.v_b = strides[2 * 3 + 0]; a2.v_h = strides[2 * 3 + 2];
+  a2.s_b = strides[5 * 3 + 0]; a2.s_h = strides[5 * 3 + 1];
+  a2.s_d = strides[5 * 3 + 2]; a2.state_k = initial_k_stride;
+  if (final_state != initial_state) {
+    a2.fs_b = strides[9 * 3 + 0]; a2.fs_h = strides[9 * 3 + 1];
+    a2.fs_d = strides[9 * 3 + 2]; a2.fs_k = final_k_stride;
+  }
+  a2.B = B; a2.Hv = Hv; a2.Hk = Hk; a2.Dk = Dk; a2.Dv = Dv;
+  a2.Hv_rows = Hv_rows;
+  a2.indexed = (initial_indices != nullptr) || (final_indices != nullptr);
+  a2.init_idx_i64 = initial_i64; a2.final_idx_i64 = final_i64;
+
+  // scratch: q_hat/k_hat [B*Hk, 2*Dk] + gates [B*Hv, 2] (f32)
+  const long long scratch_bytes =
+      (long long)B * Hk * 2 * Dk * sizeof(float) +
+      (long long)B * Hv * 2 * sizeof(float);
+  void* scratch_dev = nullptr;
+  if (xpu_malloc(&scratch_dev, scratch_bytes) != 0) {
+    std::fprintf(stderr, "[gdn] scratch alloc failed\n");
+    return;
+  }
+  void* gates_dev = (char*)scratch_dev + (long long)B * Hk * 2 * Dk * sizeof(float);
+
+  const unsigned int stage_grid =
+      (unsigned)(B * Hk) < gdn_detail::kRowClusters
+          ? (unsigned)(B * Hk) : gdn_detail::kRowClusters;
+  const unsigned int apply_grid =
+      (unsigned)Hv_rows < gdn_detail::kRowClusters
+          ? (unsigned)Hv_rows : gdn_detail::kRowClusters;
+
+  if (tag == kTagBF16) {
+    if (gate_tag == kTagF32) {
+      gdn_detail::GdnStageK2<kTagBF16, kTagF32><<<stage_grid, kCores, s>>>(
+          a1, (const ::infini::ops::Dt<kTagBF16>::Storage*)q, (const ::infini::ops::Dt<kTagBF16>::Storage*)k,
+          (const ::infini::ops::Dt<kTagF32>::Storage*)g, (const ::infini::ops::Dt<kTagF32>::Storage*)beta,
+          (float*)scratch_dev, (float*)gates_dev);
+    } else {
+      gdn_detail::GdnStageK2<kTagBF16, kTagBF16><<<stage_grid, kCores, s>>>(
+          a1, (const ::infini::ops::Dt<kTagBF16>::Storage*)q, (const ::infini::ops::Dt<kTagBF16>::Storage*)k,
+          (const ::infini::ops::Dt<kTagBF16>::Storage*)g, (const ::infini::ops::Dt<kTagBF16>::Storage*)beta,
+          (float*)scratch_dev, (float*)gates_dev);
+    }
+    gdn_detail::GdnApplyK2<kTagBF16><<<apply_grid, kCores, s>>>(
+        a2, (const ::infini::ops::Dt<kTagBF16>::Storage*)v, (::infini::ops::Dt<kTagBF16>::Storage*)out,
+        (const ::infini::ops::Dt<kTagBF16>::Storage*)initial_state,
+        (::infini::ops::Dt<kTagBF16>::Storage*)final_state,
+        (const float*)scratch_dev, (const float*)gates_dev,
+        initial_indices, final_indices);
+  } else if (tag == kTagF16) {
+    if (gate_tag == kTagF32) {
+      gdn_detail::GdnStageK2<kTagF16, kTagF32><<<stage_grid, kCores, s>>>(
+          a1, (const ::infini::ops::Dt<kTagF16>::Storage*)q, (const ::infini::ops::Dt<kTagF16>::Storage*)k,
+          (const ::infini::ops::Dt<kTagF32>::Storage*)g, (const ::infini::ops::Dt<kTagF32>::Storage*)beta,
+          (float*)scratch_dev, (float*)gates_dev);
+    } else {
+      gdn_detail::GdnStageK2<kTagF16, kTagF16><<<stage_grid, kCores, s>>>(
+          a1, (const ::infini::ops::Dt<kTagF16>::Storage*)q, (const ::infini::ops::Dt<kTagF16>::Storage*)k,
+          (const ::infini::ops::Dt<kTagF16>::Storage*)g, (const ::infini::ops::Dt<kTagF16>::Storage*)beta,
+          (float*)scratch_dev, (float*)gates_dev);
+    }
+    gdn_detail::GdnApplyK2<kTagF16><<<apply_grid, kCores, s>>>(
+        a2, (const ::infini::ops::Dt<kTagF16>::Storage*)v, (::infini::ops::Dt<kTagF16>::Storage*)out,
+        (const ::infini::ops::Dt<kTagF16>::Storage*)initial_state,
+        (::infini::ops::Dt<kTagF16>::Storage*)final_state,
+        (const float*)scratch_dev, (const float*)gates_dev,
+        initial_indices, final_indices);
+  } else {
+    gdn_detail::GdnStageK2<kTagF32, kTagF32><<<stage_grid, kCores, s>>>(
+        a1, (const ::infini::ops::Dt<kTagF32>::Storage*)q, (const ::infini::ops::Dt<kTagF32>::Storage*)k,
+        (const ::infini::ops::Dt<kTagF32>::Storage*)g, (const ::infini::ops::Dt<kTagF32>::Storage*)beta,
+        (float*)scratch_dev, (float*)gates_dev);
+    gdn_detail::GdnApplyK2<kTagF32><<<apply_grid, kCores, s>>>(
+        a2, (const ::infini::ops::Dt<kTagF32>::Storage*)v, (::infini::ops::Dt<kTagF32>::Storage*)out,
+        (const ::infini::ops::Dt<kTagF32>::Storage*)initial_state,
+        (::infini::ops::Dt<kTagF32>::Storage*)final_state,
+        (const float*)scratch_dev, (const float*)gates_dev,
+        initial_indices, final_indices);
+  }
+  xpu_wait(s);
+  xpu_free(scratch_dev);
+}
+}  // namespace kunlun_launch
+}  // namespace infini::ops

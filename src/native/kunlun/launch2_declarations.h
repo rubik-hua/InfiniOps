@@ -83,6 +83,50 @@ void LaunchQK(void* scores, const void* q, const void* k, float scale, int clen,
 void LaunchPv(void* out, const void* scores, const void* v, int clen, int heads,
               int dim, int tag, void* stream);
 
+
+void LaunchRecurrentGdn(int tag, int gate_tag, void* out, void* initial_state,
+                        void* final_state, const void* q, const void* k,
+                        const void* v, const void* g, const void* beta,
+                        const void* initial_indices, const void* final_indices,
+                        const int* strides, long long initial_k_stride,
+                        long long final_k_stride, bool initial_i64,
+                        bool final_i64, bool norm, bool indexed, int pool,
+                        int Hk, int ratio, int Dk, int Dv, int Hv_rows,
+                        void* stream);
+
+
+void LaunchGating(int tag, void* g, void* betao, const void* A_log,
+                  const void* a, const void* b, const void* dt_bias, int a_b,
+                  int a_s, int a_h, int total, int hidden, int seq, float beta,
+                  float threshold, void* stream);
+
+void LaunchCausalConvK4(int tag, void* out, void* final_state, void* state,
+                        const void* qkv, const void* weight, const void* bias,
+                        const void* cu_seqlens, const void* init_indices,
+                        const void* final_indices, const int* strides,
+                        long long init_k_stride, long long final_k_stride,
+                        bool cu_i64, bool init_i64, bool fin_i64, bool packed,
+                        int channels, int tokens, int requests, int pool,
+                        void* stream);
+
+void LaunchChunkGdr(int tag, void* out, void* final_state, void* state,
+                    const void* q, const void* k, const void* v,
+                    const void* g, const void* beta, const void* cu_seqlens,
+                    const void* init_indices, const void* fin_indices,
+                    const int* strides, bool cu_i64, bool init_i64,
+                    bool fin_i64, bool norm, bool packed, bool indexed,
+                    int T, int pool, int Hk, int ratio, int Dk, int Dv,
+                    int requests, void* stream);
+
+void LaunchMrope(int tag, void* qo, void* ko, const void* q, const void* k,
+                 const void* cos, const void* sin, const void* p,
+                 long long q_os, long long k_os, long long q_is, long long k_is,
+                 long long cos_s, long long sin_s, long long p_pa,
+                 unsigned long long tokens, unsigned long long qheads,
+                 unsigned long long kheads, unsigned long long table_len,
+                 unsigned int head, unsigned int rot, unsigned int st,
+                 unsigned int sh, unsigned int sw, bool axes, bool interleaved,
+                 bool p_i64, void* stream);
 }  // namespace kunlun_launch
 }  // namespace infini::ops
 

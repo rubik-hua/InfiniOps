@@ -1,0 +1,260 @@
+// Kunlun XPU chunked-prefill gated delta rule (per-token recurrence, the
+// same math as the shared CUDA backend): one cluster row per
+// (request, value head) walks its tokens sequentially in f32, keeping the
+// Dk x Dv state in a per-row slice of a device workspace. Tensors are all
+// top-level pointer parameters; scalars/strides travel in a by-value block
+// (<128B, XTDK constraint) with int32 offsets; index vectors are top-level
+// pointer parameters read through as1-qualified typedefs.
+#include <cmath>
+#include <cstdio>
+#include "native/kunlun/kernel_commons.h"
+
+namespace infini::ops {
+namespace chunk_detail {
+
+typedef float __attribute__((address_space(1))) *fas1_float;
+typedef const long long __attribute__((address_space(1))) *fas1_i64c;
+typedef const int __attribute__((address_space(1))) *fas1_i32c;
+
+constexpr unsigned int kRowClusters = 255;
+
+struct ChunkArgs {  // by-value, <128B: int32 offsets only
+  int q_b, q_t, q_h;
+  int k_b, k_t, k_h;
+  int v_b, v_t, v_h;
+  int out_b, out_t, out_h;
+  int st_p, st_h, st_d, st_k;
+  int g_b, g_t, g_h;
+  int bt_b, bt_t, bt_h;
+  int T, Hk, Hv, Dk, Dv, rows, pool;  // rows = requests * Hv
+  bool norm, packed, indexed;
+  int cu_i64, init_i64, fin_i64;
+};
+
+#define SLOT(idx, i64, i) \
+  ((i64) ? (int)((fas1_i64c)(idx))[(i)] : (int)((fas1_i32c)(idx))[(i)])
+
+template <int kTag>
+__global__ void ChunkGdrKernel(const ChunkArgs p, float* workspace,
+    const typename Dt<kTag>::Storage* q, const typename Dt<kTag>::Storage* k,
+    const typename Dt<kTag>::Storage* v, const float* g,
+    const float* beta,
+    typename Dt<kTag>::Storage* state, const void* cu,
+    const void* init_indices, const void* fin_indices,
+    typename Dt<kTag>::Storage* out,
+    typename Dt<kTag>::Storage* final_state) {
+  // One cluster row per (request, value head). cluster_id strides rows;
+  // all cores of the cluster cooperate inside one row (unlike the CUDA
+  // block-per-row this still gives one row per cluster).
+  __shared__ float q_vec[128], k_vec[128], v_new[128], red[kCores], scalars[3];
+  for (int row = cluster_id(); row < p.rows; row += cluster_num()) {
+    const int request = row / p.Hv;
+    const int hv = row % p.Hv;
+    const int kh = hv / (p.Hv / p.Hk);
+
+    int begin = 0, end = p.T;
+    if (p.packed && cu != nullptr) {
+      begin = SLOT(cu, p.cu_i64, request);
+      end = SLOT(cu, p.cu_i64, request + 1);
+      if (begin < 0 || end < begin || end > p.T) continue;
+    }
+    const int batch = p.packed ? 0 : request;
+    int read = request, write = request;
+    if (p.indexed) {
+      if (init_indices != nullptr)
+        read = SLOT(init_indices, p.init_i64, request);
+      if (read < 0 || read >= p.pool) continue;
+      if (fin_indices != nullptr)
+        write = SLOT(fin_indices, p.fin_i64, request);
+      if (fin_indices != nullptr && (write < 0 || write >= p.pool))
+        continue;
+    }
+
+    fas1_float state_local = (fas1_float)workspace + (long long)row * p.Dk * p.Dv;
+    // load initial state (f32)
+    const long long st_base =
+        (long long)((p.indexed && init_indices != nullptr) ? read : read) *
+            p.st_p +
+        (long long)hv * p.st_h;
+    for (int i = core_id(); i < p.Dk * p.Dv; i += kCores) {
+      const int dv = i / p.Dk, dk = i % p.Dk;
+      state_local[i] = Dt<kTag>::ToFloat(
+          state[st_base + (long long)dv * p.st_d + (long long)dk * p.st_k]);
+    }
+    __shared__ float red[kCores];
+    const float scale = rsqrt((float)p.Dk);
+
+    for (int t = begin; t < end; ++t) {
+      const long long q_base = (long long)batch * p.q_b +
+                               (long long)t * p.q_t + (long long)kh * p.q_h;
+      const long long k_base = (long long)batch * p.k_b +
+                               (long long)t * p.k_t + (long long)kh * p.k_h;
+      float q_sum = 0.f, k_sum = 0.f;
+      for (int dk = core_id(); dk < p.Dk; dk += kCores) {
+        const float qv = Dt<kTag>::ToFloat(q[q_base + dk]);
+        const float kv = Dt<kTag>::ToFloat(k[k_base + dk]);
+        q_vec[dk] = qv; k_vec[dk] = kv;
+        q_sum += qv * qv; k_sum += kv * kv;
+      }
+      sync_cluster();
+      // block reduce q_sum/k_sum
+      red[core_id()] = q_sum;
+      sync_cluster();
+      if (core_id() == 0) {
+        float s = 0.f;
+        for (int i = 0; i < (int)kCores; ++i) s += red[i];
+        red[0] = s;
+      }
+      sync_cluster();
+      q_sum = red[0];
+      red[core_id()] = k_sum;
+      sync_cluster();
+      if (core_id() == 0) {
+        float s = 0.f;
+        for (int i = 0; i < (int)kCores; ++i) s += red[i];
+        red[0] = s;
+      }
+      sync_cluster();
+      k_sum = red[0];
+
+      const long long gate_off = (long long)batch * p.g_b +
+                                 (long long)t * p.g_t + (long long)hv * p.g_h;
+      const long long bt_off = (long long)batch * p.bt_b +
+                               (long long)t * p.bt_t + (long long)hv * p.bt_h;
+      if (core_id() == 0) {
+        scalars[0] = exp(g[gate_off]);
+        scalars[1] = beta[bt_off];
+        scalars[2] = p.norm ? rsqrt(q_sum + 1e-6f) * scale : scale;
+      }
+      sync_cluster();
+      const float decay = scalars[0];
+      const float beta_t = scalars[1];
+      const float q_scale = scalars[2];
+      const float k_scale = p.norm ? rsqrt(k_sum + 1e-6f) : 1.0f;
+      for (int dk = core_id(); dk < p.Dk; dk += kCores) {
+        q_vec[dk] *= q_scale; k_vec[dk] *= k_scale;
+      }
+      sync_cluster();
+      const long long v_base = (long long)batch * p.v_b +
+                               (long long)t * p.v_t + (long long)hv * p.v_h;
+      for (int dv = core_id(); dv < p.Dv; dv += kCores) {
+        float proj = 0.f;
+        for (int dk = 0; dk < p.Dk; ++dk)
+          proj += k_vec[dk] * state_local[dv * p.Dk + dk];
+        const float v_raw = Dt<kTag>::ToFloat(v[v_base + dv]);
+        v_new[dv] = beta_t * (v_raw - decay * proj);
+      }
+      sync_cluster();
+      for (int i = core_id(); i < p.Dk * p.Dv; i += kCores) {
+        const int dv = i / p.Dk, dk = i % p.Dk;
+        state_local[i] = decay * state_local[i] + k_vec[dk] * v_new[dv];
+      }
+      sync_cluster();
+      const long long out_base = (long long)batch * p.out_b +
+                                 (long long)t * p.out_t + (long long)hv * p.out_h;
+      for (int dv = core_id(); dv < p.Dv; dv += kCores) {
+        float o = 0.f;
+        for (int dk = 0; dk < p.Dk; ++dk)
+          o += q_vec[dk] * state_local[dv * p.Dk + dk];
+        out[out_base + dv] = Dt<kTag>::FromFloat(o);
+      }
+      sync_cluster();
+    }
+
+    // write final state
+    __attribute__((address_space(1))) typename Dt<kTag>::Storage* target =
+        (fin_indices != nullptr) ? state : final_state;
+    const long long s_d = (fin_indices != nullptr) ? p.st_d : p.st_d;
+    const long long s_k = (fin_indices != nullptr) ? p.st_k : p.st_k;
+    const long long fs_base = (fin_indices != nullptr)
+        ? (long long)write * p.st_p + (long long)hv * p.st_h
+        : (long long)write * p.st_p + (long long)hv * p.st_h;
+    for (int i = core_id(); i < p.Dk * p.Dv; i += kCores) {
+      const int dv = i / p.Dk, dk = i % p.Dk;
+      target[fs_base + (long long)dv * s_d + (long long)dk * s_k] =
+          Dt<kTag>::FromFloat(state_local[i]);
+    }
+    sync_cluster();
+  }
+}
+
+}  // namespace chunk_detail
+
+namespace kunlun_launch {
+void LaunchChunkGdr(int tag, void* out, void* final_state, void* state,
+                    const void* q, const void* k, const void* v,
+                    const void* g, const void* beta, const void* cu_seqlens,
+                    const void* init_indices, const void* fin_indices,
+                    const int* strides, bool cu_i64, bool init_i64,
+                    bool fin_i64, bool norm, bool packed, bool indexed,
+                    int T, int pool, int Hk, int ratio, int Dk, int Dv,
+                    int requests, void* stream) {
+  if (requests == 0) return;
+  auto* s = static_cast<XPUStream>(stream);
+  const int Hv = Hk * ratio;
+  chunk_detail::ChunkArgs p{};
+  p.q_b = strides[0]; p.q_t = strides[1]; p.q_h = strides[2];
+  p.k_b = strides[3]; p.k_t = strides[4]; p.k_h = strides[5];
+  p.v_b = strides[6]; p.v_t = strides[7]; p.v_h = strides[8];
+  p.out_b = strides[9]; p.out_t = strides[10]; p.out_h = strides[11];
+  p.st_p = strides[12]; p.st_h = strides[13]; p.st_d = strides[14];
+  p.st_k = strides[15];
+  p.g_b = strides[16]; p.g_t = strides[17]; p.g_h = strides[18];
+  p.bt_b = strides[19]; p.bt_t = strides[20]; p.bt_h = strides[21];
+  p.T = T; p.Hk = Hk; p.Hv = Hv; p.Dk = Dk; p.Dv = Dv;
+  p.rows = requests * Hv; p.pool = pool;
+  p.norm = norm; p.packed = packed; p.indexed = indexed;
+  p.cu_i64 = cu_i64; p.init_i64 = init_i64; p.fin_i64 = fin_i64;
+
+  const long long ws_bytes = (long long)p.rows * Dk * Dv * sizeof(float);
+  void* ws = nullptr;
+  if (xpu_malloc(&ws, ws_bytes) != 0) {
+    std::fprintf(stderr, "[chunk-gdr] workspace alloc failed\n");
+    return;
+  }
+  const unsigned total_rows = (unsigned)p.rows;
+  const unsigned grid =
+      total_rows < chunk_detail::kRowClusters ? total_rows
+                                              : chunk_detail::kRowClusters;
+  if (tag == kTagBF16) {
+    chunk_detail::ChunkGdrKernel<kTagBF16><<<grid, kCores, s>>>(
+        p, (float*)ws,
+        (const ::infini::ops::Dt<kTagBF16>::Storage*)q,
+        (const ::infini::ops::Dt<kTagBF16>::Storage*)k,
+        (const ::infini::ops::Dt<kTagBF16>::Storage*)v,
+        (const float*)g,
+        (const float*)beta,
+        (::infini::ops::Dt<kTagBF16>::Storage*)state,
+        cu_seqlens, init_indices, fin_indices,
+        (::infini::ops::Dt<kTagBF16>::Storage*)out,
+        (::infini::ops::Dt<kTagBF16>::Storage*)final_state);
+  } else if (tag == kTagF16) {
+    chunk_detail::ChunkGdrKernel<kTagF16><<<grid, kCores, s>>>(
+        p, (float*)ws,
+        (const ::infini::ops::Dt<kTagF16>::Storage*)q,
+        (const ::infini::ops::Dt<kTagF16>::Storage*)k,
+        (const ::infini::ops::Dt<kTagF16>::Storage*)v,
+        (const float*)g,
+        (const float*)beta,
+        (::infini::ops::Dt<kTagF16>::Storage*)state,
+        cu_seqlens, init_indices, fin_indices,
+        (::infini::ops::Dt<kTagF16>::Storage*)out,
+        (::infini::ops::Dt<kTagF16>::Storage*)final_state);
+  } else {
+    chunk_detail::ChunkGdrKernel<kTagF32><<<grid, kCores, s>>>(
+        p, (float*)ws,
+        (const ::infini::ops::Dt<kTagF32>::Storage*)q,
+        (const ::infini::ops::Dt<kTagF32>::Storage*)k,
+        (const ::infini::ops::Dt<kTagF32>::Storage*)v,
+        (const float*)g,
+        (const float*)beta,
+        (::infini::ops::Dt<kTagF32>::Storage*)state,
+        cu_seqlens, init_indices, fin_indices,
+        (::infini::ops::Dt<kTagF32>::Storage*)out,
+        (::infini::ops::Dt<kTagF32>::Storage*)final_state);
+  }
+  xpu_wait(s);
+  xpu_free(ws);
+}
+}  // namespace kunlun_launch
+}  // namespace infini::ops
