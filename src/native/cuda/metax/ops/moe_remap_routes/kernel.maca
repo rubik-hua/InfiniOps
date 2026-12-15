@@ -1,0 +1,82 @@
+#ifndef INFINI_OPS_METAX_MOE_REMAP_ROUTES_KERNEL_MACA_
+#define INFINI_OPS_METAX_MOE_REMAP_ROUTES_KERNEL_MACA_
+
+// Single compilation unit of the MetaX MoeRemapRoutes provider: the
+// device-side remap kernel, its dtype dispatch launcher, and nothing
+// else. Shared declarations live in the registration header
+// (kernel.h); the base contract lives in src/base/moe_remap_routes.h.
+
+#include <cstdint>
+
+#include "native/cuda/metax/runtime_.h"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
+namespace infini::ops {
+namespace metax_remap_detail {
+
+// Anonymous namespace would give the launcher internal linkage and the
+// driver TU drops it; keep external linkage per the deepseek_moe pattern.
+constexpr int kThreads = 256;
+
+// One thread per (token, topk) route. Owned experts rebase into the local
+// id space; every other route becomes id -1 / weight 0 so the grouped MoE
+// kernels skip it (their routing kernels already ignore negative ids).
+__global__ void RemapRoutesKernel(const void* ids_in, void* ids_out,
+                                  const void* weights_in, void* weights_out,
+                                  int routes, long long offset,
+                                  long long local_end,
+                                  bool ids_is_int64,
+                                  bool weights_is_fp32) {
+  const int route = blockIdx.x * blockDim.x + threadIdx.x;
+  if (route >= routes) {
+    return;
+  }
+
+  long long global;
+  if (ids_is_int64) {
+    global = static_cast<const long long*>(ids_in)[route];
+  } else {
+    global = static_cast<const int*>(ids_in)[route];
+  }
+
+  bool owned = global >= offset && global < local_end;
+  if (ids_is_int64) {
+    static_cast<int*>(ids_out)[route] = owned ? static_cast<int>(global - offset) : -1;
+  } else {
+    static_cast<int*>(ids_out)[route] = owned ? static_cast<int>(global - offset) : -1;
+  }
+
+  if (weights_out == nullptr) {
+    return;
+  }
+  if (weights_is_fp32) {
+    const float w = owned ? static_cast<const float*>(weights_in)[route] : 0.0f;
+    static_cast<float*>(weights_out)[route] = w;
+  } else {
+    const auto* in16 = static_cast<const std::uint16_t*>(weights_in);
+    auto* out16 = static_cast<std::uint16_t*>(weights_out);
+    out16[route] = owned ? in16[route] : static_cast<std::uint16_t>(0);
+  }
+}
+
+void LaunchRemapRoutes(void* ids_out, void* weights_out,
+                              const void* ids_in, const void* weights_in,
+                              int routes, long long offset,
+                              long long local_end,
+                              rt::DataType ids_dtype,
+                              rt::DataType weights_dtype,
+                              Runtime<Device::Type::kMetax>::Stream stream) {
+  const bool ids_is_int64 = ids_dtype == rt::DataType::kInt64;
+  const bool weights_is_fp32 = weights_dtype == rt::DataType::kFloat32;
+  const int blocks = (routes + kThreads - 1) / kThreads;
+  RemapRoutesKernel<<<blocks, kThreads, 0, stream>>>(
+      ids_in, ids_out, weights_in, weights_out, routes, offset, local_end,
+      ids_is_int64, weights_is_fp32);
+}
+
+}  // namespace metax_remap_detail
+}  // namespace infini::ops
+
+#endif  // INFINI_OPS_METAX_MOE_REMAP_ROUTES_KERNEL_MACA_

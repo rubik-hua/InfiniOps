@@ -45,11 +45,30 @@ void Operator<FlashAttnWithKvcache, Device::Type::kMetax>::prepare(
   p.o_batch_stride = out_strides_[0];
   p.o_head_stride = out_strides_[2];
   p.seqlens_stride = lengths ? lengths->stride(0) : 0;
+  // Split-KV degree: enough splits that grid.x*y*z approaches the 104-SM
+  // machine, capped so the fp32 partial workspace stays small. Derived only
+  // from prepared shapes; the kernel splits the actual seqlen on device.
+  const std::size_t warps_now = p.num_heads * p.num_seqs;
+  std::size_t splits = 1;
+  if (warps_now < 4096) {
+    splits = std::min<std::size_t>(64, (4096 + warps_now - 1) / warps_now);
+  }
+  p.num_splits = splits;
   impl_ = std::move(state);
 }
 
 Operator<FlashAttnWithKvcache, Device::Type::kMetax>::~Operator() {
   impl_.reset();
+}
+
+std::size_t
+Operator<FlashAttnWithKvcache, Device::Type::kMetax>::workspace_size_in_bytes()
+    const {
+  auto& p = impl_->params;
+  return p.num_splits > 1
+             ? p.num_seqs * p.num_heads * p.num_splits * (2 + 512) *
+                   sizeof(float)
+             : 0;
 }
 
 void Operator<FlashAttnWithKvcache, Device::Type::kMetax>::execute(
@@ -76,8 +95,9 @@ void Operator<FlashAttnWithKvcache, Device::Type::kMetax>::execute(
   auto stream = static_cast<Runtime<Device::Type::kMetax>::Stream>(
       stream_ ? stream_ : nullptr);
   native_flash_mla::launch_mla_decode(
-      out.data(), q.data(), k_cache.data(), v_cache.data(), blocks->data(),
-      lengths->data(), q_dtype_, block_table_dtype_, impl_->params, stream);
+      out.data(), workspace_, q.data(), k_cache.data(), v_cache.data(),
+      blocks->data(), lengths->data(), q_dtype_, block_table_dtype_,
+      impl_->params, stream);
 }
 
 }  // namespace infini::ops

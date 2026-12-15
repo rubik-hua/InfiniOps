@@ -2,6 +2,7 @@
 #define INFINI_OPS_METAX_FLASH_ATTN_WITH_KVCACHE_MLA_KERNEL_H_
 
 #include <array>
+#include <cstdio>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -63,9 +64,14 @@ class Operator<FlashAttnWithKvcache, Device::Type::kMetax>
     if constexpr (!std::is_same_v<Lengths, std::optional<Tensor>>) {
       return false;  // Scalar metadata needs a separate prepared device buffer.
     } else {
-      if (!FlashAttnWithKvcache::supports(INFINI_METAX_KVCACHE_MLA_VALUES))
+      if (!FlashAttnWithKvcache::supports(INFINI_METAX_KVCACHE_MLA_VALUES)) {
+        std::fprintf(stderr, "[mla-split-dbg] base supports false\n");
         return false;
-      if (!is_mla_layout(k_cache, v_cache)) return false;
+      }
+      if (!is_mla_layout(k_cache, v_cache)) {
+        std::fprintf(stderr, "[mla-split-dbg] not mla layout\n");
+        return false;
+      }
       // The kernel reads per-sequence lengths unconditionally.
       if (!cache_seqlens) return false;
       if (k || v || rotary_cos || rotary_sin || cache_batch_idx ||
@@ -144,7 +150,9 @@ class Operator<FlashAttnWithKvcache, Device::Type::kMetax>
 
   // Graph callers must supply stable external workspace for the graph lifetime.
   bool capture_safe() const override { return true; }
-  std::size_t workspace_size_in_bytes() const override { return 0; }
+  // Split-KV partials {m, l, acc[kv_lora_rank]} per (seq, head, split) in
+  // fp32; the size depends only on prepared shapes, never on tensor values.
+  std::size_t workspace_size_in_bytes() const override;
 
  private:
   template <typename Lengths>

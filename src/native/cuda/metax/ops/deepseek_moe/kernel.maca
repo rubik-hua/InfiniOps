@@ -15,6 +15,9 @@
 namespace infini::ops {
 namespace metax_deepseek_moe_detail {
 
+// Chunks up to this many routes take the slot fast path (no host reads).
+constexpr int kSlotPathMaxRoutes = 256;
+
 inline void CheckMc(mcError_t status, const char* what) {
   if (status != mcSuccess) {
     throw std::runtime_error(std::string("MetaX DeepseekMoe ") + what +
@@ -33,6 +36,18 @@ mcblasHandle_t GetHandle() {
   return handle;
 }
 
+namespace {
+// Per-thread reusable workspace: one MallocAsync block per thread, grown as
+// needed, kept for the thread's lifetime. The engine's 8 rank threads each
+// submit one MoE per layer; per-call MallocAsync/FreeAsync on the runtime
+// allocator serializes them behind a process-wide lock and dominates decode.
+struct ThreadWorkspace {
+  void* data{nullptr};
+  std::size_t bytes{0};
+};
+thread_local ThreadWorkspace t_workspace;
+}  // namespace
+
 WorkspaceLease::WorkspaceLease(void* external, std::size_t available,
                                std::size_t required,
                                Runtime<Device::Type::kMetax>::Stream stream)
@@ -46,22 +61,34 @@ WorkspaceLease::WorkspaceLease(void* external, std::size_t available,
           "MetaX DeepseekMoe workspace is not 256-byte aligned");
     return;
   }
-  CheckMc(Runtime<Device::Type::kMetax>::MallocAsync(&data_, required, stream),
+  if (t_workspace.data && t_workspace.bytes >= required) {
+    data_ = t_workspace.data;
+    owned_ = false;  // borrowed from the thread cache; do not free
+    return;
+  }
+  if (t_workspace.data) {
+    // Grow: free the smaller block (stream-ordered against prior use).
+    if (Runtime<Device::Type::kMetax>::FreeAsync(t_workspace.data, stream) !=
+        mcSuccess) {
+      Runtime<Device::Type::kMetax>::StreamSynchronize(stream);
+      Runtime<Device::Type::kMetax>::Free(t_workspace.data);
+    }
+    t_workspace.data = nullptr;
+    t_workspace.bytes = 0;
+  }
+  void* fresh = nullptr;
+  CheckMc(Runtime<Device::Type::kMetax>::MallocAsync(&fresh, required, stream),
           "workspace MallocAsync");
-  owned_ = true;
+  t_workspace.data = fresh;
+  t_workspace.bytes = required;
+  data_ = fresh;
+  owned_ = false;  // owned by the thread cache, not this lease
 }
 
 WorkspaceLease::~WorkspaceLease() {
-  if (!owned_) return;
-  if (Runtime<Device::Type::kMetax>::FreeAsync(data_, stream_) == mcSuccess) {
-    return;
-  }
-  // Failure path only: wait for any submitted work before conventional free.
-  if (Runtime<Device::Type::kMetax>::StreamSynchronize(stream_) == mcSuccess) {
-    Runtime<Device::Type::kMetax>::Free(data_);
-    return;
-  }
-  Runtime<Device::Type::kMetax>::Free(data_);
+  // Nothing to release: external workspaces belong to the caller, cached
+  // blocks belong to the thread. (Blocks outlive this submission; reuse is
+  // stream-ordered because every user submits on the same thread stream.)
 }
 
 __global__ void CountExpertsKernel(const int* topk_indices, int* counts,
@@ -118,18 +145,6 @@ void RunChunks(std::uint8_t* base, const WorkspaceLayout& layout,
   const int topk_i = static_cast<int>(topk);
   const int experts_i = static_cast<int>(num_experts);
 
-  auto* counts = reinterpret_cast<int*>(base + layout.counts);
-  auto* offsets = reinterpret_cast<int*>(base + layout.offsets);
-  auto* positions = reinterpret_cast<int*>(base + layout.positions);
-  auto* row_to_route = reinterpret_cast<int*>(base + layout.row_to_route);
-  auto* route_to_row = reinterpret_cast<int*>(base + layout.route_to_row);
-  auto* packed = reinterpret_cast<T*>(base + layout.packed_hidden);
-  auto* gate_buf = reinterpret_cast<T*>(base + layout.gate_buf);
-  auto* up_buf = reinterpret_cast<T*>(base + layout.up_buf);
-
-  std::vector<int> host_counts(num_experts + 1);
-  std::vector<int> host_offsets(num_experts + 1);
-
   // Weights are row-major [out_features, in_features]; OP_T turns them
   // into column-major (in_features, out_features), matching the nvidia
   // run_gemm convention (m=out, n=tokens, k=in).
@@ -147,14 +162,80 @@ void RunChunks(std::uint8_t* base, const WorkspaceLayout& layout,
     }
   };
 
+  auto* counts = reinterpret_cast<int*>(base + layout.counts);
+  auto* offsets = reinterpret_cast<int*>(base + layout.offsets);
+  auto* positions = reinterpret_cast<int*>(base + layout.positions);
+  auto* row_to_route = reinterpret_cast<int*>(base + layout.row_to_route);
+  auto* route_to_row = reinterpret_cast<int*>(base + layout.route_to_row);
+  auto* packed = reinterpret_cast<T*>(base + layout.packed_hidden);
+  auto* gate_buf = reinterpret_cast<T*>(base + layout.gate_buf);
+  auto* up_buf = reinterpret_cast<T*>(base + layout.up_buf);
+
+  std::vector<int> host_counts(num_experts + 1);
+  std::vector<int> host_offsets(num_experts + 1);
+
+
   for (size_t begin = 0; begin < ntokens; begin += kChunkTokens) {
     const int tokens =
         static_cast<int>(std::min(kChunkTokens, ntokens - begin));
     const int routes = tokens * topk_i;
+
+    // ---- generic path (prefill): counts + host loop + one route sync ----
     const T* hidden_chunk = hidden + begin * hidden_size;
     const int* ids_chunk = topk_indices + begin * topk_i;
     const float* weights_chunk = topk_weights + begin * topk_i;
     T* out_chunk = out + begin * hidden_size;
+    // ---- decode fast path: fixed expert slots, no host reads, no sync ----
+    // Capacity per expert: routes (worst case all routes hit one expert) is
+    // bounded and tiny at decode; slot region = num_experts * slots.
+    if (routes <= kSlotPathMaxRoutes) {
+      const int slots_per_expert = routes;
+      const size_t slot_rows =
+          static_cast<size_t>(num_experts) * slots_per_expert;
+      auto* slot_positions = positions;  // reused: num_experts+1 ints
+      auto* packed_w =
+          reinterpret_cast<float*>(base + layout.slot_weights);
+      // zero slot counters and packed weights
+      CheckMc(MetaxRuntime::MemsetAsync(slot_positions, 0,
+                                        (num_experts + 1) * sizeof(int),
+                                        stream), "slot memset");
+      CheckMc(MetaxRuntime::MemsetAsync(packed_w, 0,
+                                        slot_rows * sizeof(float), stream),
+              "slot weights memset");
+      SlotPackKernel<T><<<routes, kThreads, 0, stream>>>(
+          hidden_chunk, ids_chunk, weights_chunk, slot_positions,
+          route_to_row, packed, packed_w, routes, hidden_i, topk_i,
+          slots_per_expert, experts_i);
+      // gate/up for every expert with static shape m = slots_per_expert
+      for (int e = 0; e < experts_i; ++e) {
+        const size_t off = static_cast<size_t>(e) * slots_per_expert;
+        gemm(gate_ptrs[e], packed + off * hidden_size,
+             gate_buf + off * intermediate_size, inter_i, slots_per_expert,
+             hidden_i, hidden_i, hidden_i, inter_i);
+        gemm(up_ptrs[e], packed + off * hidden_size,
+             up_buf + off * intermediate_size, inter_i, slots_per_expert,
+             hidden_i, hidden_i, hidden_i, inter_i);
+      }
+      SwigluSlotKernel<T>
+          <<<static_cast<int>((slot_rows * intermediate_size + kThreads - 1) /
+                              kThreads),
+             kThreads, 0, stream>>>(gate_buf, gate_buf, up_buf, packed_w,
+                                    static_cast<int>(slot_rows), inter_i);
+      for (int e = 0; e < experts_i; ++e) {
+        const size_t off = static_cast<size_t>(e) * slots_per_expert;
+        gemm(down_ptrs[e], gate_buf + off * intermediate_size,
+             packed + off * hidden_size, hidden_i, slots_per_expert, inter_i,
+             inter_i, inter_i, hidden_i);
+      }
+      SumGroupedOutKernel<T>
+          <<<(static_cast<size_t>(tokens) * hidden_size + kThreads - 1) /
+                 kThreads,
+             kThreads, 0, stream>>>(out_chunk, packed, route_to_row, tokens,
+                                    hidden_i, topk_i);
+      continue;  // next chunk (decode chunks are single)
+    }
+
+
 
     CheckMc(MetaxRuntime::MemsetAsync(counts, 0,
                                       (num_experts + 1) * sizeof(int), stream),
@@ -162,6 +243,17 @@ void RunChunks(std::uint8_t* base, const WorkspaceLayout& layout,
     CheckMc(MetaxRuntime::MemsetAsync(positions, 0,
                                       (num_experts + 1) * sizeof(int), stream),
             "memset");
+    // Wide-EP passes remapped ids containing -1 (routes not owned by this
+    // rank). PackHiddenKernel skips those, so the permutation tables must
+    // start from -1: SwigluWeightKernel skips rows whose route is -1 and
+    // SumGroupedOutKernel skips routes whose row is -1. Stale values from
+    // a previous chunk/layer would otherwise alias into valid rows.
+    CheckMc(MetaxRuntime::MemsetAsync(row_to_route, 0xFF,
+                                      routes * sizeof(int), stream),
+            "memset row_to_route");
+    CheckMc(MetaxRuntime::MemsetAsync(route_to_row, 0xFF,
+                                      routes * sizeof(int), stream),
+            "memset route_to_row");
     CountExpertsKernel<<<(routes + kThreads - 1) / kThreads, kThreads, 0,
                          stream>>>(ids_chunk, counts, routes, experts_i);
     PrefixCountsKernel<<<1, kThreads, kThreads * sizeof(int), stream>>>(
@@ -178,6 +270,9 @@ void RunChunks(std::uint8_t* base, const WorkspaceLayout& layout,
                 MetaxRuntime::kMemcpyDeviceToHost, stream),
             "offsets copy");
     CheckMc(MetaxRuntime::StreamSynchronize(stream), "route sync");
+    // Counts must be visible before the per-expert host loop below; the sync
+    // also drains queued GPU work, which is the known per-layer decode cost
+    // (see 30 tok/s notes) — kept until GEMM submission is host-count-free.
 
     for (int e = 0; e < experts_i; ++e) {
       const int count = host_counts[e];
@@ -213,8 +308,11 @@ void RunChunks(std::uint8_t* base, const WorkspaceLayout& layout,
            kThreads, 0, stream>>>(out_chunk, packed, route_to_row, tokens,
                                   hidden_i, topk_i);
   }
-  // Keep workspace reuse safe across chunks / subsequent layers.
-  CheckMc(MetaxRuntime::StreamSynchronize(stream), "final sync");
+  // No trailing StreamSynchronize: every workspace source is stream-ordered
+  // (dispatch handle lease, graph-owned workspace, or the MallocAsync-backed
+  // lease freed with FreeAsync), so a later submission reusing the same
+  // allocation is ordered behind this chunk's kernels anyway. The sync here
+  // used to drain the whole stream and cost ~0.4 ms per layer at decode.
 }
 
 // The explicit instantiations pair with the extern templates in

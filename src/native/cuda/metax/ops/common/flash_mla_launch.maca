@@ -42,10 +42,11 @@ void launch_mla_prefill(void* out, const void* q, const void* k_cache,
       "native_flash_mla::launch_mla_prefill");
 }
 
-void launch_mla_decode(void* out, const void* q, const void* k_cache,
-                       const void* v_cache, const void* block_tables,
-                       const void* seqlens, DataType data_dtype,
-                       DataType index_dtype, const MlaDecodeLaunch& p,
+void launch_mla_decode(void* out, void* partials, const void* q,
+                       const void* k_cache, const void* v_cache,
+                       const void* block_tables, const void* seqlens,
+                       DataType data_dtype, DataType index_dtype,
+                       const MlaDecodeLaunch& p,
                        Runtime<Device::Type::kMetax>::Stream stream) {
   DispatchFunc<ReducedFloatTypes, List<DataType::kInt32, DataType::kInt64>,
                List<576>>(
@@ -56,21 +57,39 @@ void launch_mla_decode(void* out, const void* q, const void* k_cache,
         using TIndex = TypeMapType<Device::Type::kMetax, ListGet<1>(list_tag)>;
         constexpr int kHeadSize = ListGet<2>(list_tag);
         constexpr int kValueHeadSize = 512;
+        // Split-KV: grid.z scales the warp count with context length so a
+        // long decode step fills the machine instead of serializing every
+        // KV token through one warp per head. num_splits == 1 keeps the
+        // original single-warp contract without touching the workspace.
+        const unsigned splits = static_cast<unsigned>(p.num_splits);
         dim3 grid(static_cast<unsigned>(p.num_heads),
-                  static_cast<unsigned>(p.num_seqs));
-        op::flash::cuda::FlashMlaDecodeWarpKernel<TIndex, TData, kHeadSize,
-                                                  kValueHeadSize>
+                  static_cast<unsigned>(p.num_seqs), splits);
+        op::flash::cuda::FlashMlaDecodeSplitKernel<TIndex, TData, kHeadSize,
+                                                   kValueHeadSize>
             <<<grid, 32, 0, stream>>>(
-                static_cast<TData*>(out), static_cast<const TData*>(q),
+                static_cast<TData*>(out), static_cast<float*>(partials),
+                static_cast<const TData*>(q),
                 static_cast<const TData*>(k_cache),
                 static_cast<const TData*>(v_cache),
                 static_cast<const TIndex*>(block_tables),
                 static_cast<const TIndex*>(seqlens), p.num_heads,
-                p.num_kv_heads, p.scale, p.max_num_blocks_per_seq, p.block_size,
+                p.num_kv_heads, p.num_splits, p.scale,
+                p.max_num_blocks_per_seq, p.block_size,
                 p.q_batch_stride, p.q_head_stride, p.k_block_stride,
                 p.k_head_stride, p.k_slot_stride, p.v_block_stride,
                 p.v_head_stride, p.v_slot_stride, p.o_batch_stride,
                 p.o_head_stride, p.block_table_batch_stride, p.seqlens_stride);
+        if (splits > 1) {
+          dim3 merge_grid(static_cast<unsigned>(p.num_heads),
+                          static_cast<unsigned>(p.num_seqs));
+          op::flash::cuda::FlashMlaDecodeMergeKernel<TIndex, TData, kHeadSize,
+                                                     kValueHeadSize>
+              <<<merge_grid, 32, 0, stream>>>(
+                  static_cast<TData*>(out), static_cast<const float*>(partials),
+                  static_cast<const TIndex*>(seqlens), p.num_heads,
+                  p.num_splits, p.o_batch_stride, p.o_head_stride,
+                  p.seqlens_stride);
+        }
       },
       "native_flash_mla::launch_mla_decode");
 }

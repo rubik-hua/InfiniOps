@@ -18,6 +18,7 @@ struct MlaPrefillLaunch {
 
 struct MlaDecodeLaunch {
   std::size_t num_heads, num_seqs, num_kv_heads;
+  std::size_t num_splits;
   std::size_t max_num_blocks_per_seq, block_size;
   float scale;
   std::ptrdiff_t block_table_batch_stride;
@@ -35,10 +36,11 @@ void launch_mla_prefill(void* out, const void* q, const void* k_cache,
                         const MlaPrefillLaunch& p,
                         Runtime<Device::Type::kMetax>::Stream stream);
 
-void launch_mla_decode(void* out, const void* q, const void* k_cache,
-                       const void* v_cache, const void* block_tables,
-                       const void* seqlens, DataType data_dtype,
-                       DataType index_dtype, const MlaDecodeLaunch& p,
+void launch_mla_decode(void* out, void* partials, const void* q,
+                       const void* k_cache, const void* v_cache,
+                       const void* block_tables, const void* seqlens,
+                       DataType data_dtype, DataType index_dtype,
+                       const MlaDecodeLaunch& p,
                        Runtime<Device::Type::kMetax>::Stream stream);
 
 }  // namespace infini::ops::native_flash_mla

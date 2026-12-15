@@ -37,7 +37,7 @@ constexpr size_t kChunkTokens = 4096;
 
 struct WorkspaceLayout {
   size_t counts, offsets, positions, row_to_route, route_to_row, packed_hidden,
-      gate_buf, up_buf, total;
+      gate_buf, up_buf, slot_weights, total;
 };
 
 inline size_t AlignUp(size_t value, size_t alignment = 256) {
@@ -54,10 +54,18 @@ inline WorkspaceLayout Layout(size_t num_experts, size_t routes,
   l.positions = AlignUp(l.offsets + (num_experts + 1) * sizeof(int));
   l.row_to_route = AlignUp(l.positions + (num_experts + 1) * sizeof(int));
   l.route_to_row = l.row_to_route + routes * sizeof(int);
+  // Packed rows: the generic path uses `routes` rows; the decode slot path
+  // packs num_experts * slots_per_expert rows (slots_per_expert == routes).
+  // Slot path buffers hold num_experts * slots rows (slots == routes here);
+  // generic path only needs `routes`. Size for the worst of the two.
+  const size_t buf_rows = std::max(routes, num_experts * routes);
+  const size_t packed_bytes = buf_rows * hidden_size * element_size;
+  const size_t act_bytes = buf_rows * intermediate_size * element_size;
   l.packed_hidden = AlignUp(l.route_to_row + routes * sizeof(int));
-  l.gate_buf = AlignUp(l.packed_hidden + routes * hidden_size * element_size);
-  l.up_buf = AlignUp(l.gate_buf + routes * intermediate_size * element_size);
-  l.total = AlignUp(l.up_buf + routes * intermediate_size * element_size);
+  l.gate_buf = AlignUp(l.packed_hidden + packed_bytes);
+  l.up_buf = AlignUp(l.gate_buf + act_bytes);
+  l.slot_weights = AlignUp(l.up_buf + act_bytes);
+  l.total = AlignUp(l.slot_weights + num_experts * 256 * sizeof(float));
   return l;
 }
 
@@ -112,7 +120,57 @@ __global__ void PackHiddenKernel(const T* hidden, const int* topk_indices,
   }
 }
 
-// In-place SiLU(gate) * up * topk_weight over the expert-packed buffer.
+// Decode fast path: pack routed rows into per-expert fixed slots. Expert e
+// owns rows [e*slots_per_expert, (e+1)*slots_per_expert); slot index within
+// the expert comes from an atomic counter that starts at zero each call
+// (cleared by the caller). Rows beyond the capacity are dropped: the routed
+// weight table only carries `slots_per_expert` entries per expert, so the
+// caller must size it >= max per-expert route count (decode: topk).
+template <typename T>
+__global__ void SlotPackKernel(const T* hidden, const int* topk_indices,
+                               const float* topk_weights, int* positions,
+                               int* route_to_row, T* packed_hidden,
+                               float* packed_weights, int routes,
+                               int hidden_size, int topk, int slots_per_expert,
+                               int num_experts) {
+  const int route = blockIdx.x;
+  if (route >= routes) {
+    return;
+  }
+  const int tid = threadIdx.x;
+  const int expert = topk_indices[route];
+  __shared__ int slot;
+  if (tid == 0) {
+    if (expert >= 0 && expert < num_experts) {
+      const int local = atomicAdd(positions + expert, 1);
+      if (local < slots_per_expert) {
+        slot = expert * slots_per_expert + local;
+        route_to_row[route] = slot;
+      } else {
+        slot = -1;
+        route_to_row[route] = -1;
+      }
+    } else {
+      // Dropped route (not owned): mark -1 so the reduction skips it.
+      slot = -1;
+      route_to_row[route] = -1;
+    }
+  }
+  __syncthreads();
+  if (slot < 0) {
+    return;
+  }
+  const int token = route / topk;
+  for (int h = tid; h < hidden_size; h += blockDim.x) {
+    packed_hidden[static_cast<size_t>(slot) * hidden_size + h] =
+        hidden[static_cast<size_t>(token) * hidden_size + h];
+  }
+  if (tid == 0) {
+    packed_weights[slot] = topk_weights[route];
+  }
+}
+
+// In-place SiLU(gate) * up * packed_weight over the expert-packed buffer.
 template <typename T>
 __global__ void SwigluWeightKernel(T* activated, const T* gate, const T* up,
                                    const float* topk_weights,
@@ -125,6 +183,14 @@ __global__ void SwigluWeightKernel(T* activated, const T* gate, const T* up,
   }
   const int row = idx / intermediate_size;
   const int route = row_to_route[row];
+  if (route < 0) {
+    // Wide-EP remap leaves unpacked rows (no local expert owns this
+    // route). Zero them so downstream reads stay defined; these rows are
+    // never read by the down GEMM (counts/offsets only cover packed
+    // rows) and route_to_row marks them -1 for the reduction.
+    activated[idx] = static_cast<T>(0);
+    return;
+  }
   const float g = static_cast<float>(gate[idx]);
   const float u = static_cast<float>(up[idx]);
   const float silu = g / (1.0f + expf(-g));
@@ -147,10 +213,34 @@ __global__ void SumGroupedOutKernel(T* out, const T* packed_out,
   for (int k = 0; k < topk; ++k) {
     const int route = token * topk + k;
     const int row = route_to_row[route];
+    if (row < 0) {
+      // Route not packed on this rank (wide-EP): no local contribution.
+      continue;
+    }
     acc += static_cast<float>(
         packed_out[static_cast<size_t>(row) * hidden_size + h]);
   }
   out[idx] = static_cast<T>(acc);
+}
+
+// Slot-path activation: SiLU(gate)*up scaled by the per-row packed weight.
+// Unfilled slots (no route) have packed_weights == 0, so their outputs are 0
+// and the down GEMM result for those rows is garbage-free (zero rows in =
+// zero rows out) and never read by the reduction.
+template <typename T>
+__global__ void SwigluSlotKernel(T* activated, const T* gate, const T* up,
+                                 const float* packed_weights, int rows,
+                                 int intermediate_size) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int total = rows * intermediate_size;
+  if (idx >= total) {
+    return;
+  }
+  const int row = idx / intermediate_size;
+  const float g = static_cast<float>(gate[idx]);
+  const float u = static_cast<float>(up[idx]);
+  const float silu = g / (1.0f + expf(-g));
+  activated[idx] = static_cast<T>(silu * u * packed_weights[row]);
 }
 
 // Expert-grouped MoE: pack routed tokens by expert, run gate/up/down GEMMs

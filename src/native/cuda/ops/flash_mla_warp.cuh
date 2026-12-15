@@ -14,6 +14,11 @@ namespace op::flash::cuda {
 // (kv_lora_rank = 512). One warp per (token, head); the query reduction
 // spans the packed qk dims while the value accumulation and output span
 // the value latent dims. Numerics follow the verified 021 kernels.
+//
+// Decode uses split-KV: grid.z covers disjoint KV ranges so a long-context
+// decode step fills more than one warp per head. Each split writes its
+// partial (m, l, acc) to fp32 workspace and a merge warp-kernel combines
+// them with the same online-softmax algebra (flash-decoding).
 constexpr int kWarpSize = 32;
 constexpr float kLog2e = 1.4426950408889634f;
 
@@ -137,6 +142,231 @@ __global__ void FlashMlaDecodeWarpKernel(
     const int dim = lane * kVDimsPerThread + i;
     outptr[dim] = static_cast<TData>(acc[i] * inv_l);
   }
+}
+
+
+// Split-KV decode: one warp per (head, seq, split). Split s owns KV tokens
+// [s*chunk, min((s+1)*chunk, seqlen)) with chunk = ceil(seqlen / num_splits),
+// so a longer step uses more of the machine while empty splits exit after
+// reading seqlens. Each split writes fp32 partials {m, l, acc[kVHeadSize]}
+// at workspace[((seq*heads + head)*num_splits + split)] * (2 + kVHeadSize);
+// num_splits == 1 skips the workspace and writes the normalized output
+// directly (the original single-warp contract).
+template <typename TIndex, typename TData, int kQkHeadSize, int kVHeadSize>
+__global__ void FlashMlaDecodeSplitKernel(
+    TData* __restrict__ out, float* __restrict__ partials,
+    const TData* __restrict__ q, const TData* __restrict__ k_cache,
+    const TData* __restrict__ v_cache, const TIndex* __restrict__ block_tables,
+    const TIndex* __restrict__ seqlens, std::size_t num_heads,
+    std::size_t num_kv_heads, std::size_t num_splits, float scale,
+    std::size_t max_num_blocks_per_seq, std::size_t block_size,
+    std::ptrdiff_t q_batch_stride, std::ptrdiff_t q_head_stride,
+    std::ptrdiff_t k_cache_block_stride, std::ptrdiff_t k_cache_head_stride,
+    std::ptrdiff_t k_cache_slot_stride, std::ptrdiff_t v_cache_block_stride,
+    std::ptrdiff_t v_cache_head_stride, std::ptrdiff_t v_cache_slot_stride,
+    std::ptrdiff_t o_batch_stride, std::ptrdiff_t o_head_stride,
+    std::ptrdiff_t block_table_batch_stride, std::ptrdiff_t seqlens_stride) {
+  constexpr int kQDimsPerThread = kQkHeadSize / kWarpSize;
+  constexpr int kVDimsPerThread = kVHeadSize / kWarpSize;
+
+  const int seqidx = blockIdx.y;
+  const int head_idx = blockIdx.x;
+  const int split = blockIdx.z;
+  const int lane = threadIdx.x;
+
+  const int seqlen = static_cast<int>(seqlens[seqidx * seqlens_stride]);
+  if (seqlen <= 0) {
+    if (num_splits == 1) {
+      TData* outptr = out + seqidx * o_batch_stride + head_idx * o_head_stride;
+#pragma unroll
+      for (int i = 0; i < kVDimsPerThread; ++i) {
+        outptr[lane * kVDimsPerThread + i] = static_cast<TData>(0.0f);
+      }
+    } else {
+      float* dst = partials +
+                   (static_cast<std::size_t>(seqidx) * num_heads + head_idx) *
+                       num_splits *
+                       (2 + kVHeadSize);
+      dst[0] = -INFINITY;
+      dst[1] = 0.0f;
+    }
+    return;
+  }
+
+  const int chunk = (seqlen + static_cast<int>(num_splits) - 1) /
+                    static_cast<int>(num_splits);
+  const int t_begin = split * chunk;
+  const int t_end = min(seqlen, t_begin + chunk);
+  if (t_begin >= seqlen && num_splits > 1) {
+    float* dst = partials +
+                 (static_cast<std::size_t>(seqidx) * num_heads + head_idx) *
+                     num_splits * (2 + kVHeadSize);
+    dst[0] = -INFINITY;
+    dst[1] = 0.0f;
+    return;
+  }
+
+  const int queries_per_kv = static_cast<int>(num_heads / num_kv_heads);
+  const int kv_head_idx = head_idx / queries_per_kv;
+  const float scale_log2 = scale * kLog2e;
+  const TIndex* block_table = block_tables + seqidx * block_table_batch_stride;
+  const TData* qptr = q + seqidx * q_batch_stride + head_idx * q_head_stride;
+
+  float qreg[kQDimsPerThread];
+  float acc[kVDimsPerThread];
+#pragma unroll
+  for (int i = 0; i < kQDimsPerThread; ++i) {
+    const int dim = lane * kQDimsPerThread + i;
+    qreg[i] = static_cast<float>(qptr[dim]);
+  }
+#pragma unroll
+  for (int i = 0; i < kVDimsPerThread; ++i) {
+    acc[i] = 0.0f;
+  }
+
+  float m = -INFINITY;
+  float l = 0.0f;
+  const int page_block_size = static_cast<int>(block_size);
+  // First logical block holding t_begin; later iterations step whole pages.
+  int logical_block = t_begin / page_block_size;
+  int t_base = logical_block * page_block_size;
+  for (; t_base < t_end && logical_block < static_cast<int>(max_num_blocks_per_seq);
+       ++logical_block, t_base += page_block_size) {
+    const int physical_block = static_cast<int>(block_table[logical_block]);
+    const TData* k_base = k_cache + physical_block * k_cache_block_stride +
+                          kv_head_idx * k_cache_head_stride;
+    const TData* v_base = v_cache + physical_block * v_cache_block_stride +
+                          kv_head_idx * v_cache_head_stride;
+    const int token_lo = max(t_base, t_begin);
+    const int token_hi = min(t_base + page_block_size, t_end);
+    for (int token = token_lo; token < token_hi; ++token) {
+      const int token_in_block = token - t_base;
+      const TData* k_ptr = k_base + token_in_block * k_cache_slot_stride;
+      const TData* v_ptr = v_base + token_in_block * v_cache_slot_stride;
+
+      float qk = 0.0f;
+#pragma unroll
+      for (int i = 0; i < kQDimsPerThread; ++i) {
+        const int dim = lane * kQDimsPerThread + i;
+        qk += qreg[i] * static_cast<float>(k_ptr[dim]);
+      }
+
+      qk = MlaWarpReduceSum(qk);
+
+      float alpha = 1.0f;
+      float beta = 0.0f;
+      if (lane == 0) {
+        const float score = qk * scale_log2;
+        const float m_new = fmaxf(m, score);
+        alpha = exp2f(m - m_new);
+        beta = exp2f(score - m_new);
+        l = l * alpha + beta;
+        m = m_new;
+      }
+      alpha = MlaWarpBroadcast(alpha, 0);
+      beta = MlaWarpBroadcast(beta, 0);
+
+#pragma unroll
+      for (int i = 0; i < kVDimsPerThread; ++i) {
+        const int dim = lane * kVDimsPerThread + i;
+        acc[i] = acc[i] * alpha + beta * static_cast<float>(v_ptr[dim]);
+      }
+    }
+  }
+
+  if (num_splits == 1) {
+    TData* outptr = out + seqidx * o_batch_stride + head_idx * o_head_stride;
+    float inv_l = 0.0f;
+    if (lane == 0) {
+      inv_l = 1.0f / (l + 1e-6f);
+    }
+    inv_l = MlaWarpBroadcast(inv_l, 0);
+#pragma unroll
+    for (int i = 0; i < kVDimsPerThread; ++i) {
+      const int dim = lane * kVDimsPerThread + i;
+      outptr[dim] = static_cast<TData>(acc[i] * inv_l);
+    }
+    return;
+  }
+
+  float* dst = partials +
+               (static_cast<std::size_t>(seqidx) * num_heads + head_idx) *
+                   num_splits * (2 + kVHeadSize);
+  dst[0] = m;
+  dst[1] = l;
+#pragma unroll
+  for (int i = 0; i < kVDimsPerThread; ++i) {
+    const int dim = lane * kVDimsPerThread + i;
+    dst[2 + dim] = acc[i];
+  }
+}
+
+// Flash-decoding merge: one warp per (seq, head) combines the fp32 partials
+// of all splits with the online-softmax algebra and writes the normalized
+// output. Splits with l == 0 contribute nothing.
+template <typename TIndex, typename TData, int kQkHeadSize, int kVHeadSize>
+__global__ void FlashMlaDecodeMergeKernel(
+    TData* __restrict__ out, const float* __restrict__ partials,
+    const TIndex* __restrict__ seqlens, std::size_t num_heads,
+    std::size_t num_splits, std::ptrdiff_t o_batch_stride,
+    std::ptrdiff_t o_head_stride, std::ptrdiff_t seqlens_stride) {
+  constexpr int kVDimsPerThread = kVHeadSize / kWarpSize;
+  const int seqidx = blockIdx.y;
+  const int head_idx = blockIdx.x;
+  const int lane = threadIdx.x;
+
+  const int seqlen = static_cast<int>(seqlens[seqidx * seqlens_stride]);
+  TData* outptr = out + seqidx * o_batch_stride + head_idx * o_head_stride;
+  if (seqlen <= 0) {
+#pragma unroll
+    for (int i = 0; i < kVDimsPerThread; ++i) {
+      outptr[lane * kVDimsPerThread + i] = static_cast<TData>(0.0f);
+    }
+    return;
+  }
+
+  const float* base = partials +
+                      (static_cast<std::size_t>(seqidx) * num_heads + head_idx) *
+                      num_splits * (2 + kVHeadSize);
+  const float* my = base + static_cast<int>(0);
+  float acc[kVDimsPerThread];
+#pragma unroll
+  for (int i = 0; i < kVDimsPerThread; ++i) {
+    acc[i] = 0.0f;
+  }
+  float m = my[0];
+  float l = my[1];
+  // Pass 1: global max over splits (m == -INFINITY marks empty splits).
+  for (int s = 1; s < static_cast<int>(num_splits); ++s) {
+    const float ms = base[static_cast<std::ptrdiff_t>(s) * (2 + kVHeadSize)];
+    if (ms > m) m = ms;
+  }
+  // Pass 2: weighted accumulation.
+  float l_total = 0.0f;
+  for (int s = 0; s < static_cast<int>(num_splits); ++s) {
+    const float* ps = base + static_cast<std::ptrdiff_t>(s) * (2 + kVHeadSize);
+    const float ls = ps[1];
+    if (ls <= 0.0f) continue;
+    const float w = exp2f(ps[0] - m);
+#pragma unroll
+    for (int i = 0; i < kVDimsPerThread; ++i) {
+      const int dim = lane * kVDimsPerThread + i;
+      acc[i] += w * ps[2 + dim];
+    }
+    l_total += w * ls;
+  }
+
+  float inv_l = 0.0f;
+  if (lane == 0) {
+    inv_l = 1.0f / (l_total + 1e-6f);
+  }
+  inv_l = MlaWarpBroadcast(inv_l, 0);
+#pragma unroll
+  for (int i = 0; i < kVDimsPerThread; ++i) {
+    const int dim = lane * kVDimsPerThread + i;
+    outptr[dim] = static_cast<TData>(acc[i] * inv_l);
+  }
+  (void)l;
 }
 
 // Prefill: packed variable-length queries over a paged latent KV cache.
