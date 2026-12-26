@@ -6,8 +6,17 @@
 
 #include "base/fill.h"
 #include "native/kunlun/elementwise_common.h"
-#include "native/kunlun/launch2_declarations.h"
 #include "native/kunlun/runtime_.h"
+
+namespace infini::ops {
+namespace kunlun_launch {
+
+void LaunchFill(int element_size, int tag, void* out, int ndim,
+                const long long* shape, const long long* out_strides,
+                unsigned long long total, float value, void* stream);
+
+}  // namespace kunlun_launch
+}  // namespace infini::ops
 
 namespace infini::ops {
 

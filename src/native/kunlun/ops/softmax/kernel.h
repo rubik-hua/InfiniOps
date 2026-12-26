@@ -6,8 +6,17 @@
 
 #include "base/softmax.h"
 #include "native/kunlun/elementwise_common.h"
-#include "native/kunlun/launch2_declarations.h"
 #include "native/kunlun/runtime_.h"
+
+namespace infini::ops {
+namespace kunlun_launch {
+
+void LaunchSoftmax(int tag, void* out, const void* in, unsigned int rows,
+                   int dim, long long in_row_stride, long long out_row_stride,
+                   void* stream);
+
+}  // namespace kunlun_launch
+}  // namespace infini::ops
 
 namespace infini::ops {
 

@@ -5,8 +5,19 @@
 
 #include "base/fused_add_rms_norm.h"
 #include "native/kunlun/elementwise_common.h"
-#include "native/kunlun/launch2_declarations.h"
 #include "native/kunlun/runtime_.h"
+#include "native/kunlun/vendor_infer.h"
+
+namespace infini::ops {
+namespace kunlun_launch {
+
+void LaunchFusedAddRmsNorm(int tag, void* in_out, void* residual, const void* w,
+                           unsigned int rows, int dim, float eps,
+                           long long in_row_stride,
+                           long long residual_row_stride, void* stream);
+
+}  // namespace kunlun_launch
+}  // namespace infini::ops
 
 namespace infini::ops {
 
@@ -33,16 +44,26 @@ class Operator<FusedAddRmsNorm, Device::Type::kKunlun>
       return false;
     }
     // Uniform-row contract (see softmax/rms_norm): the per-row kernel walks
-    // rows at r * stride(-2); rank >= 3 views with non-uniform outer row
-    // spacing would be silently misread.
-    if (input.shape().size() >= 3 &&
-        (input.stride(-2) !=
-             static_cast<Tensor::Stride>(input.shape().back()) ||
-         residual.stride(-2) !=
-             static_cast<Tensor::Stride>(residual.shape().back()))) {
-      return false;
-    }
-    return true;
+    // rows at r * stride(-2); rank >= 3 views must tile outer dims relative
+    // to stride(-2) (already asserted by the base constructor, rechecked
+    // here for supports() callers).
+    const auto uniform_rows = [](const Tensor& t) {
+      const std::size_t ndim = t.ndim();
+      if (ndim < 3) return true;
+      const Tensor::Stride row_stride = t.stride(ndim - 2);
+      unsigned long long rows_below =
+          static_cast<unsigned long long>(t.size(ndim - 2));
+      for (std::size_t i = ndim - 2; i-- > 0;) {
+        if (t.size(i) > 1 &&
+            t.stride(i) !=
+                static_cast<Tensor::Stride>(rows_below) * row_stride) {
+          return false;
+        }
+        rows_below *= static_cast<unsigned long long>(t.size(i));
+      }
+      return true;
+    };
+    return uniform_rows(input) && uniform_rows(residual);
   }
 
   void operator()(Tensor input, Tensor residual,
@@ -71,6 +92,35 @@ class Operator<FusedAddRmsNorm, Device::Type::kKunlun>
       rows = input.shape().size() == 2
                  ? static_cast<unsigned int>(input.shape()[0])
                  : 1;
+    }
+
+    // Vendor fused kernel is vectorized and much faster than the in-tree
+    // scalar kernel. The three trailing flags match the vendor wrapper call
+    // (normalize enabled); with all-zero flags bf16 norm output is wrong.
+    if ((tag == kunlun_vendor::kTagF16 || tag == kunlun_vendor::kTagBF16) &&
+        rows > 0 && dim_ > 0 && weight.has_value() &&
+        weight->dtype() == input.dtype() && weight->ndim() == 1 &&
+        weight->stride(0) == 1 &&
+        (rows == 1 || (in_row_stride == static_cast<long long>(dim_) &&
+                       res_row_stride == static_cast<long long>(dim_)))) {
+      auto* ctx = kunlun_vendor::BindStream(stream);
+      if (ctx != nullptr) {
+        const int rc =
+            tag == kunlun_vendor::kTagF16
+                ? vendor_add_rms_layer_norm_f16(
+                      ctx, input.data(), residual.data(), input.data(),
+                      static_cast<int64_t>(rows), static_cast<int64_t>(dim_),
+                      epsilon, weight->data(), nullptr, nullptr,
+                      residual.data(), nullptr, false, false, true)
+                : vendor_add_rms_layer_norm_bf16(
+                      ctx, input.data(), residual.data(), input.data(),
+                      static_cast<int64_t>(rows), static_cast<int64_t>(dim_),
+                      epsilon, weight->data(), nullptr, nullptr,
+                      residual.data(), nullptr, false, false, true);
+        if (rc == 0) {
+          return;
+        }
+      }
     }
 
     kunlun_launch::LaunchFusedAddRmsNorm(

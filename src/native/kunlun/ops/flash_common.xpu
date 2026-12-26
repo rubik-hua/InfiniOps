@@ -82,6 +82,51 @@ __global__ void BroadcastGqaKernel(const unsigned short* in,
   }
 }
 
+// Two-cache variant: gathers K and V pages in one launch — the per-kernel
+// fixed launch/complete cost dominates small decode gathers on P800, so
+// halving the kernel count halves that floor.
+__global__ void GatherPageKVKernel(long long* out_k, long long* out_v,
+                                   const long long* cache_k,
+                                   const long long* cache_v,
+                                   const int* block_table,
+                                   int max_blocks_per_seq, int page_size,
+                                   int kv_heads, int dim, int clen,
+                                   int num_blocks) {
+  const int words = dim / 4;
+  const unsigned long long rows =
+      (unsigned long long)clen * (unsigned long long)kv_heads;
+  for (unsigned long long t = cluster_id(); t < rows; t += cluster_num()) {
+    const int token = (int)(t / kv_heads);
+    const int g = (int)(t % kv_heads);
+    const int page_idx = token / page_size;
+    const int blk = (page_idx >= 0 && page_idx < max_blocks_per_seq)
+                        ? block_table[page_idx]
+                        : -1;
+    const int off = token % page_size;
+    auto dst_k = out_k + t * (unsigned long long)words;
+    auto dst_v = out_v + t * (unsigned long long)words;
+    if (blk < 0 || blk >= num_blocks) {
+      const unsigned long long zero = 0ULL;
+      for (int w = core_id(); w < words; w += 64) {
+        dst_k[w] = static_cast<long long>(zero);
+        dst_v[w] = static_cast<long long>(zero);
+      }
+      continue;
+    }
+    const unsigned long long src_off =
+        ((unsigned long long)blk * (kv_heads * page_size * dim) +
+         (unsigned long long)g * (page_size * dim) +
+         (unsigned long long)off * dim) /
+        4;
+    auto src_k = cache_k + src_off;
+    auto src_v = cache_v + src_off;
+    for (int w = core_id(); w < words; w += 64) {
+      dst_k[w] = src_k[w];
+      dst_v[w] = src_v[w];
+    }
+  }
+}
+
 __global__ void GatherPageKernel(long long* out, const long long* cache,
                                  const int* block_table, int max_blocks_per_seq,
                                  int page_size, int kv_heads, int dim, int clen,
@@ -127,32 +172,44 @@ __global__ void GatherPageKernel(long long* out, const long long* cache,
 // fp16 decoded as bf16 silently produces garbage (the fields do not align).
 __global__ void QKKernel(float* scores, const long long* q, const long long* k,
                          float scale, int clen, int heads, int dim,
-                         bool fp16 = false) {
+                         bool fp16 = false, int kv_heads = 0) {
   const int words = dim / 4;  // dim 16-bit elems = dim/4 64-bit words
-  for (int h = cluster_id(); h < heads; h += cluster_num()) {
-    auto qh = q + (unsigned long long)h * words;
-    // k is [clen, heads, dim] (token-major, GQA-broadcast); per-head row
-    // stride spans the whole head count.
-    for (int s = core_id(); s < clen; s += 64) {
-      auto ks = k + (unsigned long long)s * heads * words +
-                (unsigned long long)h * words;
-      auto qh_w = qh;
-      auto ks_w = ks;
-      float acc = 0.0f;
-      for (int w = 0; w < words; ++w) {
-        const unsigned long long qw = static_cast<unsigned long long>(qh_w[w]);
-        const unsigned long long kw = static_cast<unsigned long long>(ks_w[w]);
+  // kv_heads == 0 keeps the legacy GQA-broadcast layout ([clen, heads, dim]);
+  // otherwise k is [clen, kv_heads, dim] and head h reads group h/kv_heads.
+  const int kh = kv_heads > 0 ? kv_heads : heads;
+  // 2D task unfold: every (head, token) pair is one independent 64-word
+  // dot product fanned over cluster*core lanes — the old h-outer / s-inner
+  // split left clusters idle whenever heads < cluster_num() and serialized
+  const unsigned long long tasks =
+      (unsigned long long)heads * (unsigned long long)clen;
+  const unsigned long long lanes = (unsigned long long)cluster_num() * 64ull;
+  for (unsigned long long t =
+           (unsigned long long)cluster_id() * 64ull + core_id();
+       t < tasks; t += lanes) {
+    const int h = (int)(t / (unsigned long long)clen);
+    const int s = (int)(t % (unsigned long long)clen);
+    {
+      auto qh = q + (unsigned long long)h * words;
+      // k is [clen, kh, dim] token-major; per-head row stride spans kh.
+      {
+        auto ks = k + (unsigned long long)s * kh * words +
+                  (unsigned long long)(h / (heads / kh)) * words;
+        float acc = 0.0f;
+        for (int w = 0; w < words; ++w) {
+          const unsigned long long qw = static_cast<unsigned long long>(qh[w]);
+          const unsigned long long kw = static_cast<unsigned long long>(ks[w]);
 #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-          const unsigned short qv =
-              static_cast<unsigned short>((qw >> (e * 16)) & 0xffffu);
-          const unsigned short kv =
-              static_cast<unsigned short>((kw >> (e * 16)) & 0xffffu);
-          acc += fp16 ? F16ToFloat(qv) * F16ToFloat(kv)
-                      : BF16ToFloat(qv) * BF16ToFloat(kv);
+          for (int e = 0; e < 4; ++e) {
+            const unsigned short qv =
+                static_cast<unsigned short>((qw >> (e * 16)) & 0xffffu);
+            const unsigned short kv =
+                static_cast<unsigned short>((kw >> (e * 16)) & 0xffffu);
+            acc += fp16 ? F16ToFloat(qv) * F16ToFloat(kv)
+                        : BF16ToFloat(qv) * BF16ToFloat(kv);
+          }
         }
+        scores[(unsigned long long)h * clen + s] = acc * scale;
       }
-      scores[(unsigned long long)h * clen + s] = acc * scale;
     }
   }
 }
@@ -161,27 +218,51 @@ __global__ void QKKernel(float* scores, const long long* q, const long long* k,
 // 8B-aligned in the token-major layout (heads*dim and dim are multiples of 4),
 // so cores slice rows into 64-bit words (4 elems each). `fp16` selects the
 // conversion (see QKKernel).
-__global__ void PvKernel(long long* out, const float* scores,
-                         const long long* v, int clen, int heads, int dim,
-                         bool fp16 = false) {
+__global__ void PvKernel(long long* out, float* scores, const long long* v,
+                         int clen, int heads, int dim, bool fp16 = false,
+                         int kv_heads = 0) {
   const int words = dim / 4;
+  // kv_heads == 0 keeps the legacy GQA-broadcast layout ([clen, heads, dim]);
+  // otherwise v is [clen, kv_heads, dim] and head h reads group h/kv_heads.
+  const int kh = kv_heads > 0 ? kv_heads : heads;
   for (int h = cluster_id(); h < heads; h += cluster_num()) {
     auto sc = scores + (unsigned long long)h * clen;
+    // Two-pass softmax with parallel segment reduction: the old form
+    // scanned the whole row serially TWICE (max, denom) plus one exp per
+    // element inside the accumulation loop (3x serial exp passes). Here
+    // the 64 cores each scan clen/64 elements, one cluster reduction
+    // produces (mx, denom), and a final parallel pass overwrites sc[]
+    // with the normalized p[s] — the accumulation loop then reads p
+    // directly with zero exp work.
+    __shared__ float sh_pmx[64];
+    __shared__ float sh_pden[64];
+    float pmx = -__builtin_inff();
+    for (int s = core_id(); s < clen; s += 64) pmx = fmax(pmx, sc[s]);
+    sh_pmx[core_id()] = pmx;
+    sync_cluster();
     float mx = -__builtin_inff();
-    for (int s = 0; s < clen; ++s) mx = fmax(mx, sc[s]);
+    for (int i = 0; i < 64; ++i) mx = fmax(mx, sh_pmx[i]);
+    float pden = 0.0f;
+    for (int s = core_id(); s < clen; s += 64) pden += exp(sc[s] - mx);
+    sh_pden[core_id()] = pden;
+    sync_cluster();
     float denom = 0.0f;
-    for (int s = 0; s < clen; ++s) denom += exp(sc[s] - mx);
-    // v is [clen, heads, dim] (token-major, GQA-broadcast), addressed in words.
-    auto vh = v + (unsigned long long)h * words;
+    for (int i = 0; i < 64; ++i) denom += sh_pden[i];
+    for (int s = core_id(); s < clen; s += 64) {
+      sc[s] = exp(sc[s] - mx) / denom;
+    }
+    sync_cluster();
+    // v is [clen, kh, dim] token-major, addressed in words.
+    auto vh = v + (unsigned long long)(h / (heads / kh)) * words;
     auto oh = out + (unsigned long long)h * words;
     for (int w = core_id(); w < words; w += 64) {
       float acc[4];
 #pragma unroll
       for (int e = 0; e < 4; ++e) acc[e] = 0.0f;
       for (int s = 0; s < clen; ++s) {
-        const float p = exp(sc[s] - mx) / denom;
+        const float p = sc[s];
         const unsigned long long vw = static_cast<unsigned long long>(
-            vh[(unsigned long long)s * heads * (unsigned long long)words +
+            vh[(unsigned long long)s * kh * (unsigned long long)words +
                (unsigned long long)w]);
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
@@ -213,6 +294,18 @@ void LaunchGqaBroadcast(void* out, const void* in, int tokens, int kv_heads,
       tokens, kv_heads, head_num, head_dim);
 }
 
+void LaunchGatherPageKV(void* out_k, void* out_v, const void* cache_k,
+                        const void* cache_v, const void* block_table,
+                        int max_blocks_per_seq, int page_size, int kv_heads,
+                        int dim, int clen, int num_blocks, void* stream) {
+  klgemm::GatherPageKVKernel<<<8u, 64u, static_cast<XPUStream>(stream)>>>(
+      static_cast<long long*>(out_k), static_cast<long long*>(out_v),
+      static_cast<const long long*>(cache_k),
+      static_cast<const long long*>(cache_v),
+      static_cast<const int*>(block_table), max_blocks_per_seq, page_size,
+      kv_heads, dim, clen, num_blocks);
+}
+
 void LaunchGatherPage(void* out, const void* cache, const void* block_table,
                       int max_blocks_per_seq, int page_size, int kv_heads,
                       int dim, int clen, int num_blocks, int tag, void* stream) {
@@ -226,21 +319,22 @@ void LaunchGatherPage(void* out, const void* cache, const void* block_table,
 }
 
 void LaunchQK(void* scores, const void* q, const void* k, float scale, int clen,
-              int heads, int dim, int tag, void* stream) {
+              int heads, int dim, int tag, void* stream, int kv_heads) {
   // The packed payloads are dtype-agnostic 16-bit words; the conversion
   // must match the element type or fp16 bits decode as garbage.
   const bool fp16 = (tag == kTagF16);
-  klgemm::QKKernel<<<8u, 64u, static_cast<XPUStream>(stream)>>>(
+  klgemm::QKKernel<<<32u, 64u, static_cast<XPUStream>(stream)>>>(
       static_cast<float*>(scores), static_cast<const long long*>(q),
-      static_cast<const long long*>(k), scale, clen, heads, dim, fp16);
+      static_cast<const long long*>(k), scale, clen, heads, dim, fp16,
+      kv_heads);
 }
 
 void LaunchPv(void* out, const void* scores, const void* v, int clen, int heads,
-              int dim, int tag, void* stream) {
+              int dim, int tag, void* stream, int kv_heads) {
   const bool fp16 = (tag == kTagF16);
-  klgemm::PvKernel<<<8u, 64u, static_cast<XPUStream>(stream)>>>(
-      static_cast<long long*>(out), static_cast<const float*>(scores),
-      static_cast<const long long*>(v), clen, heads, dim, fp16);
+  klgemm::PvKernel<<<32u, 64u, static_cast<XPUStream>(stream)>>>(
+      static_cast<long long*>(out), static_cast<float*>(scores),
+      static_cast<const long long*>(v), clen, heads, dim, fp16, kv_heads);
 }
 
 void LaunchGatherKv(int tag, void* out, const void* cache, const void* kvlod,

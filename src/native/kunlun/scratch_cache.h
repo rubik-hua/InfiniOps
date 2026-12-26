@@ -31,12 +31,29 @@ namespace kunlun_scratch {
 // implicit fence) or the thread exits. It is NOT a cross-stream sync
 // primitive: callers relying on ordering against another stream must fence
 // themselves. Returns nullptr on allocation failure; callers report.
-inline void* Acquire(void* stream, std::size_t bytes, const char* tag) {
-  struct Arena {
-    void* ptr = nullptr;
-    std::size_t cap = 0;
-  };
+struct Arena {
+  void* ptr = nullptr;
+  std::size_t cap = 0;
+};
+
+inline std::map<std::pair<void*, const char*>, Arena>& Arenas() {
   static thread_local std::map<std::pair<void*, const char*>, Arena> arenas;
+  return arenas;
+}
+
+// Returns an already allocated buffer for (stream, tag) without allocating.
+inline void* Lookup(void* stream, std::size_t bytes, const char* tag) {
+  auto& arenas = Arenas();
+  const auto it = arenas.find({stream, tag});
+  if (it == arenas.end() || it->second.ptr == nullptr ||
+      it->second.cap < bytes) {
+    return nullptr;
+  }
+  return it->second.ptr;
+}
+
+inline void* Acquire(void* stream, std::size_t bytes, const char* tag) {
+  auto& arenas = Arenas();
   Arena& arena = arenas[{stream, tag}];
   if (arena.cap >= bytes && arena.ptr != nullptr) {
     return arena.ptr;

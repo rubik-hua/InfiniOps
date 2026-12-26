@@ -14,16 +14,37 @@
 
 #include "linked/torch/kunlun/cache_layout.h"
 #include "native/kunlun/elementwise_common.h"
-#include "native/kunlun/launch2_declarations.h"
 #include "native/kunlun/scratch_cache.h"
 
-// Vendor `libxpu_flash_attention.so` (xmlir package) provides the bf16 paged
-// decode entry `paged_attention_xft`. Its declaration lives in
+// Vendor `libxpu_flash_attention.so` (xmlir package) provides bf16/fp16 paged
+// decode entries `paged_attention_xft`. Their declarations live in
 // torch_xmlir/xhpc/xfa/include/flash_api.h (not on the CMake include path);
-// the signature below mirrors that header and the linked required symbol.
+// the signatures below mirror those headers and the linked required symbols.
 #include <xpu/refactor/context/newcontext.h>
 #include <xpu/refactor/core/dtype.h>
 #include <xpu/xdnn_types.h>
+
+namespace infini::ops {
+namespace kunlun_launch {
+
+void LaunchCopy(int element_size, void* out, const void* in, int ndim,
+                const long long* shape, const long long* in_strides,
+                const long long* out_strides, unsigned long long total,
+                void* stream);
+
+void LaunchGatherPageKV(void* out_k, void* out_v, const void* cache_k,
+                        const void* cache_v, const void* block_table,
+                        int max_blocks_per_seq, int page_size, int kv_heads,
+                        int dim, int clen, int num_blocks, void* stream);
+
+void LaunchPv(void* out, const void* scores, const void* v, int clen, int heads,
+              int dim, int tag, void* stream, int kv_heads = 0);
+
+void LaunchQK(void* scores, const void* q, const void* k, float scale, int clen,
+              int heads, int dim, int tag, void* stream, int kv_heads = 0);
+
+}  // namespace kunlun_launch
+}  // namespace infini::ops
 
 namespace baidu::xpu::xfa {
 
@@ -72,6 +93,29 @@ struct VendorPagedAttnXft {
     baidu::xpu::api::VectorParam<int> valid_batch{nullptr, 0, nullptr};
     return baidu::xpu::xfa::paged_attention_xft<bfloat16, bfloat16, bfloat16,
                                                 float, tfloat32, tfloat32,
+                                                float, int, false, 0>(
+        ctx, out, query, /*key=*/nullptr, /*value=*/nullptr, key_cache,
+        value_cache, num_kv_heads, scale, block_table, ctxlen, valid_batch,
+        block_size, max_context_len,
+        /*alibi_slopes=*/nullptr, batch, head_num, head_dim, max_blocks);
+  }
+
+  static int call_f16(baidu::xpu::api::Context* ctx, float16* out,
+                      const float16* query, const float16* key_cache,
+                      const float16* value_cache, std::int64_t num_kv_heads,
+                      float scale, const int* block_table,
+                      const int* context_len_dev,
+                      const std::vector<int>& context_len_host,
+                      std::int64_t block_size, std::int64_t max_context_len,
+                      std::int64_t batch, std::int64_t head_num,
+                      std::int64_t head_dim, std::int64_t max_blocks) {
+    baidu::xpu::api::VectorParam<int> ctxlen{
+        const_cast<int*>(context_len_host.data()),
+        static_cast<int>(context_len_host.size()),
+        const_cast<int*>(context_len_dev)};
+    baidu::xpu::api::VectorParam<int> valid_batch{nullptr, 0, nullptr};
+    return baidu::xpu::xfa::paged_attention_xft<float16, float16, float16,
+                                                float16, float16, float16,
                                                 float, int, false, 0>(
         ctx, out, query, /*key=*/nullptr, /*value=*/nullptr, key_cache,
         value_cache, num_kv_heads, scale, block_table, ctxlen, valid_batch,
@@ -155,15 +199,15 @@ int KvcacheRun(void* stream, const Tensor& q, const Tensor& k_cache,
     max_len = std::max(max_len, clen);
   }
 
-  // Decode fast path: bf16 uses the vendor xft entry directly on the raw
-  // head-major cache. fp16 intentionally uses the decomposed chain because
-  // the vendor library does not instantiate xft for float16.
+  // Decode fast path: both bf16 and fp16 use the vendor xft entry directly
+  // on the raw head-major cache when the shipped symbol pairing is available.
   if (max_len > 0) {
     const int64_t pages = (max_len + block_size - 1) / block_size;
     const int64_t vendor_max_context_len = pages * block_size;
+    baidu::xpu::api::Context* ctx = DecodeVendorContext(stream);
+    int rc;
     if constexpr (std::is_same<T, bfloat16>::value) {
-      baidu::xpu::api::Context* ctx = DecodeVendorContext(stream);
-      const int rc = VendorPagedAttnXft::call_bf16(
+      rc = VendorPagedAttnXft::call_bf16(
           ctx, static_cast<bfloat16*>(out_ptr),
           static_cast<const bfloat16*>(query),
           static_cast<const bfloat16*>(key_cache),
@@ -174,18 +218,30 @@ int KvcacheRun(void* stream, const Tensor& q, const Tensor& k_cache,
           static_cast<std::int64_t>(batch), static_cast<std::int64_t>(head_num),
           static_cast<std::int64_t>(head_dim),
           static_cast<std::int64_t>(max_blocks_per_seq));
-      if (rc == 0) {
-        return 0;
-      }
-      // Warn once so a persistent vendor failure is visible without spamming
-      // stderr on every layer/token when the fallback remains active.
-      static std::atomic<bool> xft_warned{false};
-      if (!xft_warned.exchange(true, std::memory_order_relaxed)) {
-        std::fprintf(stderr,
-                     "InfiniOps Kunlun: paged_attention_xft failed with rc=%d; "
-                     "falling back to decomposed decode attention\n",
-                     rc);
-      }
+    } else {
+      rc = VendorPagedAttnXft::call_f16(
+          ctx, static_cast<float16*>(out_ptr),
+          static_cast<const float16*>(query),
+          static_cast<const float16*>(key_cache),
+          static_cast<const float16*>(value_cache),
+          static_cast<std::int64_t>(kv_head_num), scale, block_table_ptr,
+          context_len_dev, context_len_host,
+          static_cast<std::int64_t>(block_size), vendor_max_context_len,
+          static_cast<std::int64_t>(batch), static_cast<std::int64_t>(head_num),
+          static_cast<std::int64_t>(head_dim),
+          static_cast<std::int64_t>(max_blocks_per_seq));
+    }
+    if (rc == 0) {
+      return 0;
+    }
+    // Warn once so a persistent vendor failure is visible without spamming
+    // stderr on every layer/token when the fallback remains active.
+    static std::atomic<bool> xft_warned{false};
+    if (!xft_warned.exchange(true, std::memory_order_relaxed)) {
+      std::fprintf(stderr,
+                   "InfiniOps Kunlun: paged_attention_xft failed with rc=%d; "
+                   "falling back to decomposed decode attention\n",
+                   rc);
     }
   }
 
@@ -196,49 +252,38 @@ int KvcacheRun(void* stream, const Tensor& q, const Tensor& k_cache,
     clen_eff = static_cast<int>(max_context_len);
   }
   const int clen_max = clen_eff;
-  const int64_t kv_gather_elems = batch * clen_max * head_num * head_dim;
+  const int64_t kv_tmp_elems = clen_max * kv_head_num * head_dim;
   const size_t dec_bytes =
-      static_cast<size_t>(kv_gather_elems) * 4 * sizeof(T) +
+      static_cast<size_t>(kv_tmp_elems) * 2 * sizeof(T) +
       static_cast<size_t>(batch) * head_num * clen_max * sizeof(float);
   void* dec_scratch = kunlun_scratch::Acquire(stream, dec_bytes, "xfa_dec");
   if (dec_scratch == nullptr) {
     return -1002;
   }
   auto* k_tmp = static_cast<T*>(dec_scratch);
-  auto* v_tmp = k_tmp + kv_gather_elems;
-  auto* k_ext = v_tmp + kv_gather_elems;
-  auto* v_ext = k_ext + kv_gather_elems;
-  float* scores = reinterpret_cast<float*>(v_ext + kv_gather_elems);
+  auto* v_tmp = k_tmp + kv_tmp_elems;
+  float* scores = reinterpret_cast<float*>(v_tmp + kv_tmp_elems);
 
   for (int64_t b = 0; b < batch; ++b) {
     const int clen = context_len_host[b];
     const int* block_table_row = block_table_ptr + b * max_blocks_per_seq;
-    T* k_b = k_ext + b * clen_max * head_num * head_dim;
-    T* v_b = v_ext + b * clen_max * head_num * head_dim;
     T* out_b = out_ptr + b * head_num * head_dim;
-    kunlun_launch::LaunchGatherPage(
-        k_tmp, key_cache, block_table_row, static_cast<int>(max_blocks_per_seq),
-        static_cast<int>(block_size), static_cast<int>(kv_head_num),
-        static_cast<int>(head_dim), clen, num_blocks, dtype_tag, stream);
-    kunlun_launch::LaunchGatherPage(
-        v_tmp, value_cache, block_table_row,
+    kunlun_launch::LaunchGatherPageKV(
+        k_tmp, v_tmp, key_cache, value_cache, block_table_row,
         static_cast<int>(max_blocks_per_seq), static_cast<int>(block_size),
         static_cast<int>(kv_head_num), static_cast<int>(head_dim), clen,
-        num_blocks, dtype_tag, stream);
-    kunlun_launch::LaunchGqaBroadcast(
-        k_b, k_tmp, clen, static_cast<int>(kv_head_num),
-        static_cast<int>(head_num), static_cast<int>(head_dim), stream);
-    kunlun_launch::LaunchGqaBroadcast(
-        v_b, v_tmp, clen, static_cast<int>(kv_head_num),
-        static_cast<int>(head_num), static_cast<int>(head_dim), stream);
-
+        num_blocks, stream);
+    // GQA is resolved inside QK/Pv (token-major KV, h / kv_heads indexing);
+    // this avoids the redundant GQA broadcast copy.
     const T* q_b = query + b * head_num * head_dim;
-    kunlun_launch::LaunchQK(scores + b * head_num * clen_max, q_b, k_b, scale,
+    kunlun_launch::LaunchQK(scores + b * head_num * clen_max, q_b, k_tmp, scale,
                             clen, static_cast<int>(head_num),
-                            static_cast<int>(head_dim), dtype_tag, stream);
-    kunlun_launch::LaunchPv(out_b, scores + b * head_num * clen_max, v_b, clen,
-                            static_cast<int>(head_num),
-                            static_cast<int>(head_dim), dtype_tag, stream);
+                            static_cast<int>(head_dim), dtype_tag, stream,
+                            static_cast<int>(kv_head_num));
+    kunlun_launch::LaunchPv(out_b, scores + b * head_num * clen_max, v_tmp,
+                            clen, static_cast<int>(head_num),
+                            static_cast<int>(head_dim), dtype_tag, stream,
+                            static_cast<int>(kv_head_num));
   }
   xpu_wait(static_cast<XPUStream>(stream));
   return 0;

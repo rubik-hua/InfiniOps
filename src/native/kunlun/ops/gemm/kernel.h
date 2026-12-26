@@ -12,9 +12,27 @@
 #include "native/kunlun/blas.h"
 #include "native/kunlun/blas_utils.h"
 #include "native/kunlun/elementwise_common.h"    // kunlun_launch::LaunchCast
-#include "native/kunlun/launch2_declarations.h"  // LaunchFill
 #include "native/kunlun/runtime_.h"
 #include "native/kunlun/scratch_cache.h"
+#include "native/kunlun/vendor_infer.h"
+#include "native/kunlun/xbf16_unit_scale.h"
+#include "native/kunlun/xbf16_weight_cache.h"
+
+namespace infini::ops {
+namespace kunlun_launch {
+
+void LaunchCast(int tag_in, int tag_out, void* out, const void* in,
+                unsigned long long total, void* stream);
+
+void LaunchScaleF32(void* y, unsigned long long total, float alpha,
+                    void* stream);
+
+void LaunchFill(int element_size, int tag, void* out, int ndim,
+                const long long* shape, const long long* out_strides,
+                unsigned long long total, float value, void* stream);
+
+}  // namespace kunlun_launch
+}  // namespace infini::ops
 
 namespace infini::ops {
 
@@ -80,6 +98,18 @@ class Operator<Gemm, Device::Type::kKunlun>
     const bool flag_b = trans_b.value_or(0) != 0;
     if (!y.IsContiguous()) {
       throw std::runtime_error("kunlun gemm: output must be contiguous");
+    }
+    // Fast BF16 path: weights repacked in place during post-load sit in
+    // xbf16 storage with a registered per-tensor scale; activations are
+    // encoded per token by the vendor kernel and fed to the vendor xbf16
+    // GEMM. Any layout/shape outside this contract falls through to xBLAS.
+    if (y_type_ == DataType::kBFloat16 && a_type_ == DataType::kBFloat16 &&
+        b_type_ == DataType::kBFloat16 && !c.has_value() && !flag_a &&
+        !flag_b && batch_count_ == 1 && a.ndim() == 2 && b.ndim() == 2 &&
+        y.ndim() == 2) {
+      if (TryXbf16Gemm(a, b, y)) {
+        return;
+      }
     }
     if (a.strides().size() != 2 || b.strides().size() != 2) {
       // Batched calls keep 3-d shapes; fold leading batch into strides.
@@ -183,6 +213,88 @@ class Operator<Gemm, Device::Type::kKunlun>
   }
 
  private:
+  bool TryXbf16Gemm(const Tensor& a, const Tensor& b, const Tensor& y) const {
+    const auto m = static_cast<int64_t>(m_);
+    const auto n = static_cast<int64_t>(n_);
+    const auto k = static_cast<int64_t>(k_);
+    if (m <= 0 || n <= 0 || k <= 0 || (k % 128) != 0) {
+      return false;
+    }
+    // A is a row-major contiguous [m, k] matrix.
+    if (a.shape() != Tensor::Shape{static_cast<Tensor::Size>(m),
+                                   static_cast<Tensor::Size>(k)} ||
+        a.stride(1) != 1 || (m > 1 && a.stride(0) != k)) {
+      return false;
+    }
+    // Y is a fresh contiguous row-major [m, n] matrix.
+    if (y.shape() != Tensor::Shape{static_cast<Tensor::Size>(m),
+                                   static_cast<Tensor::Size>(n)} ||
+        y.stride(1) != 1 || (m > 1 && y.stride(0) != n)) {
+      return false;
+    }
+    if (b.shape() != Tensor::Shape{static_cast<Tensor::Size>(k),
+                                   static_cast<Tensor::Size>(n)}) {
+      return false;
+    }
+    bool w_trans = true;
+    int64_t ldw = k;
+    if (b.stride(0) == 1 && b.stride(1) == static_cast<Tensor::Stride>(k)) {
+      // Permuted view of a contiguous [n, k] weight (the dense-linear case).
+      w_trans = true;
+      ldw = k;
+    } else if (b.stride(1) == 1 &&
+               b.stride(0) == static_cast<Tensor::Stride>(n)) {
+      // Contiguous [k, n] weight storage.
+      w_trans = false;
+      ldw = n;
+    } else {
+      return false;
+    }
+    if (b.numel() != static_cast<std::size_t>(n * k)) {
+      return false;
+    }
+    const void* scale_w =
+        kunlun_xbf16::LookupScale(b.data(), b.device(), b.numel());
+    if (scale_w == nullptr) {
+      return false;
+    }
+    auto* stream = static_cast<XPUStream>(stream_ ? stream_ : nullptr);
+    const std::size_t act_bytes = static_cast<std::size_t>(m) *
+                                  static_cast<std::size_t>(k) *
+                                  sizeof(uint16_t);
+    void* act_enc = kunlun_scratch::Acquire(stream, act_bytes, "xbf16_act");
+    if (act_enc == nullptr) {
+      return false;
+    }
+    auto* ctx = kunlun_vendor::BindStream(stream);
+    const float* scale_x = kunlun_xbf16::EnsureUnitScale(a.device());
+    if (scale_x == nullptr) {
+      return false;
+    }
+    int rc = vendor_infer_init_te_cast_bf16(ctx, a.data(), act_enc,
+                                            static_cast<int64_t>(m * k));
+    if (rc != 0) {
+      throw std::runtime_error(
+          "kunlun xbf16 GEMM: activation init_te cast failed rc=" +
+          std::to_string(rc));
+    }
+    const baidu::xpu::api::Activation_t act(
+        baidu::xpu::api::Activation_t::LINEAR);
+    rc = vendor_xblas_fc_fusion_xbf16(
+        ctx, act_enc, b.data(), const_cast<void*>(y.data()), m, n, k,
+        /*x_trans=*/false, w_trans, nullptr, nullptr, nullptr, /*ldx=*/k, ldw,
+        /*ldy=*/n, alpha_, 0.0f, nullptr, act, scale_x,
+        static_cast<const float*>(scale_w),
+        /*scale_x_mode=*/0, /*scale_w_mode=*/0);
+    if (rc != 0) {
+      throw std::runtime_error(
+          "kunlun xbf16 GEMM failed rc=" + std::to_string(rc) + " m=" +
+          std::to_string((long long)m) + " n=" + std::to_string((long long)n) +
+          " k=" + std::to_string((long long)k));
+    }
+    return true;
+  }
+
   // Flat y += c over  (contiguous, same shape). Uploads fresh 1-d
   // metadata each call — negligible next to the GEMM itself.
   void RunFlatAdd(const void* c, void* y, unsigned long long elems,

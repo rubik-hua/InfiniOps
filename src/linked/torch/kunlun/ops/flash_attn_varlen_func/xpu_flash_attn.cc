@@ -10,7 +10,6 @@
 
 #include "linked/torch/kunlun/cache_layout.h"
 #include "native/kunlun/elementwise_common.h"
-#include "native/kunlun/launch2_declarations.h"
 #include "native/kunlun/scratch_cache.h"
 
 // Vendor `libxpu_flash_attention.so` (xmlir package) provides varlen prefill
@@ -22,6 +21,25 @@
 #include <xpu/refactor/context/newcontext.h>
 #include <xpu/refactor/core/dtype.h>
 #include <xpu/xdnn_types.h>
+
+namespace infini::ops {
+namespace kunlun_launch {
+
+void LaunchCopy(int element_size, void* out, const void* in, int ndim,
+                const long long* shape, const long long* in_strides,
+                const long long* out_strides, unsigned long long total,
+                void* stream);
+
+void LaunchGatherKv(int tag, void* out, const void* cache, const void* kvlod,
+                    const void* block_tables, int kv_heads, int dim,
+                    int page_size, int bt_stride, int batch, int kv_tokens,
+                    int num_blocks, void* stream);
+
+void LaunchGqaBroadcast(void* out, const void* in, int tokens, int kv_heads,
+                        int q_heads, int dim, void* stream);
+
+}  // namespace kunlun_launch
+}  // namespace infini::ops
 
 namespace baidu::xpu::xfa {
 

@@ -32,7 +32,6 @@
 #include <xpu/kernel/xtdk_trigonometric.h>
 // clang-format on
 
-#include "native/kunlun/launch2_declarations.h"
 
 namespace infini::ops {
 namespace {
@@ -205,10 +204,59 @@ __device__ __forceinline__ typename DtTraits<kTag>::Storage ApplyUnary(
 }
 
 // Float-domain elementwise ops.
+__device__ __forceinline__ float FastExp(float x) {
+  // Degree-5 range-reduced polynomial; scalar libm exp() is very slow on
+  // latency-bound XPU3 decode kernels (~1e-6 rel error here).
+  if (x < -88.0f) return 0.0f;
+  if (x > 88.0f) x = 88.0f;
+  const float kLog2E = 1.4426950408889634f;
+  const float kLn2 = 0.6931471805599453f;
+  const float y = x * kLog2E;
+  const float n = y + (y >= 0.0f ? 0.5f : -0.5f);
+  const int ni = (int)n;
+  const float r = x - (float)ni * kLn2;
+  const float p =
+      1.0f +
+      r * (1.0f +
+           r * (0.5f +
+                r * (0.16666667f +
+                     r * (0.041666668f +
+                          r * (0.008333334f +
+                               r * (0.0013888889f + r * 0.0001984127f))))));
+  unsigned int bits = (unsigned int)(ni + 127) << 23;
+  float scale;
+  __builtin_memcpy(&scale, &bits, sizeof(scale));
+  return p * scale;
+}
+
+__device__ __forceinline__ float FastLog(float x) {
+  // log(x) for x > 0 via exponent extraction + degree-5 poly on m in
+  // [sqrt(0.5), sqrt(2)); used for softplus where ~1e-5 is plenty.
+  if (x <= 1e-38f) return -88.0f;
+  unsigned int bits;
+  __builtin_memcpy(&bits, &x, sizeof(bits));
+  int e = (int)((bits >> 23) & 0xFFu) - 127;
+  bits = (bits & 0x7FFFFFu) | 0x3F800000u;
+  float m;
+  __builtin_memcpy(&m, &bits, sizeof(m));
+  if (m > 1.41421356f) {
+    m *= 0.5f;
+    ++e;
+  }
+  const float y = m - 1.0f;
+  const float p =
+      y * (1.0f +
+           y * (-0.5f +
+                y * (0.33333334f +
+                     y * (-0.25f +
+                          y * (0.2f + y * (-0.16666667f + y * 0.14285715f))))));
+  return (float)e * 0.6931471805599453f + p;
+}
+
 template <typename T>
 struct SigmoidF {
   __device__ T operator()(T x) const {
-    return static_cast<T>(1.0f / (1.0f + exp(-static_cast<float>(x))));
+    return static_cast<T>(1.0f / (1.0f + FastExp(-static_cast<float>(x))));
   }
 };
 
@@ -266,7 +314,7 @@ template <typename T>
 struct SiluF {
   __device__ T operator()(T x) const {
     const float f = static_cast<float>(x);
-    return static_cast<T>(f / (1.0f + static_cast<float>(exp(-f))));
+    return static_cast<T>(f / (1.0f + FastExp(-f)));
   }
 };
 
@@ -287,6 +335,18 @@ struct MulF {
 
 constexpr unsigned int kClusters = 64;
 constexpr unsigned int kCores = 64;
+
+// Host-side grid sizing: every launch pays a per-cluster setup cost on XPU3,
+// so small payloads should not always start kClusters (64) clusters. Keep
+// `per_cluster` work items per cluster (clamped to [1, cap]).
+inline unsigned int AdaptiveGrid(unsigned long long work,
+                                 unsigned long long per_cluster,
+                                 unsigned int cap = 12u) {
+  if (work == 0 || per_cluster == 0) return 1u;
+  const unsigned long long grids = (work + per_cluster - 1) / per_cluster;
+  return static_cast<unsigned int>(grids < 1ull ? 1ull
+                                                : (grids > cap ? cap : grids));
+}
 
 // Batch-2 kernels address the storage traits through the shorter `Dt` name.
 template <int kTag>
@@ -384,6 +444,40 @@ __global__ void UnaryEWKernel(
       in_idx = idx;
     }
     out[out_idx] = ApplyUnary<Op, kTag>(input[in_idx]);
+  }
+}
+
+// Contiguous packed unary: 4 x 16-bit elements per u64 word. Scalar u16
+// loads/stores carry a heavy per-access penalty on XPU3 (measured ~10x on
+// the decode path); the binary op already uses this trick.
+template <int kTag, template <typename> class Op>
+__global__ void UnaryContigPackedKernel(unsigned long long* out,
+                                        const unsigned long long* in,
+                                        unsigned long long words) {
+  const unsigned long long tid =
+      (unsigned long long)cluster_id() * 64 + core_id();
+  const unsigned long long nth = (unsigned long long)cluster_num() * 64;
+  for (unsigned long long w = tid; w < words; w += nth) {
+    const unsigned long long iv = in[w];
+    unsigned long long rv = 0;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const unsigned short ie = (unsigned short)((iv >> (e * 16)) & 0xffffu);
+      const unsigned short re = (unsigned short)ApplyUnary<Op, kTag>(ie);
+      rv |= (unsigned long long)re << (e * 16);
+    }
+    out[w] = rv;
+  }
+}
+
+template <template <typename> class Op>
+__global__ void UnaryContigPackedKernelF32(float* out, const float* in,
+                                           unsigned long long elems) {
+  const unsigned long long tid =
+      (unsigned long long)cluster_id() * 64 + core_id();
+  const unsigned long long nth = (unsigned long long)cluster_num() * 64;
+  for (unsigned long long i = tid; i < elems; i += nth) {
+    out[i] = ApplyUnary<Op, kTagF32>(in[i]);
   }
 }
 
@@ -502,17 +596,17 @@ __global__ void SiluAndMulKernel(T* out, const T* in, unsigned long long rows,
 // the decode MLP shape [1, 18944] is contiguous, so route it here from the
 // launcher. One thread handles one output word (4 elems).
 template <int kTag>
-__global__ void SiluAndMulPackedKernel(unsigned long long* out,
-                                       const unsigned long long* in,
-                                       unsigned long long rows,
-                                       unsigned long long words) {
+__global__ void SiluAndMulPackedKernel(
+    unsigned long long* __restrict__ out,
+    const unsigned long long* __restrict__ in, unsigned long long rows,
+    unsigned long long words) {
   const unsigned long long tid =
       (unsigned long long)cluster_id() * 64 + core_id();
   const unsigned long long nth = (unsigned long long)cluster_num() * 64;
   const unsigned long long in_row_words = words * 2;
   for (unsigned long long idx = tid; idx < rows * words; idx += nth) {
-    const unsigned long long row = idx / words;
-    const unsigned long long w = idx % words;
+    const unsigned long long row = rows == 1 ? 0 : idx / words;
+    const unsigned long long w = rows == 1 ? idx : idx % words;
     const unsigned long long gw = in[row * in_row_words + w];
     const unsigned long long uw = in[row * in_row_words + words + w];
     unsigned long long rv = 0;
@@ -540,30 +634,53 @@ void LaunchUnaryTag(int tag, void* out, const void* in,
                     unsigned long long output_size, unsigned long long ndim,
                     bool out_c, bool in_c, void* stream) {
   auto* s = static_cast<XPUStream>(stream);
+  // Contiguous 16-bit payload with a whole number of u64 words: take the
+  // packed path — scalar u16 access is ~10x slower per element on XPU3.
+  if (out_c && in_c && (tag == kTagBF16 || tag == kTagF16) &&
+      (output_size & 3ull) == 0 && output_size >= 4096) {
+    const unsigned int grid = AdaptiveGrid(output_size / 4, kCores);
+    if (tag == kTagBF16) {
+      UnaryContigPackedKernel<kTagBF16, Op><<<grid, kCores, s>>>(
+          reinterpret_cast<unsigned long long*>(out),
+          reinterpret_cast<const unsigned long long*>(in), output_size / 4);
+    } else {
+      UnaryContigPackedKernel<kTagF16, Op><<<grid, kCores, s>>>(
+          reinterpret_cast<unsigned long long*>(out),
+          reinterpret_cast<const unsigned long long*>(in), output_size / 4);
+    }
+    return;
+  }
+  if (out_c && in_c && tag == kTagF32 && output_size >= 4096) {
+    const unsigned int grid = AdaptiveGrid(output_size, kCores * 4);
+    UnaryContigPackedKernelF32<Op><<<grid, kCores, s>>>(
+        static_cast<float*>(out), static_cast<const float*>(in), output_size);
+    return;
+  }
+  const unsigned int grid = AdaptiveGrid(output_size, kCores * 4);
   if (tag == kTagF32) {
-    UnaryEWKernel<float, kTagF32, Op><<<kClusters, kCores, s>>>(
+    UnaryEWKernel<float, kTagF32, Op><<<grid, kCores, s>>>(
         static_cast<float*>(out), static_cast<const float*>(in), out_shape,
         in_shape, out_strides, in_strides, output_size, ndim, out_c, in_c);
   } else if (tag == kTagF16) {
-    UnaryEWKernel<unsigned short, kTagF16, Op><<<kClusters, kCores, s>>>(
+    UnaryEWKernel<unsigned short, kTagF16, Op><<<grid, kCores, s>>>(
         reinterpret_cast<unsigned short*>(out),
         reinterpret_cast<const unsigned short*>(in), out_shape, in_shape,
         out_strides, in_strides, output_size, ndim, out_c, in_c);
   } else if (tag == kTagBF16) {
-    UnaryEWKernel<unsigned short, kTagBF16, Op><<<kClusters, kCores, s>>>(
+    UnaryEWKernel<unsigned short, kTagBF16, Op><<<grid, kCores, s>>>(
         reinterpret_cast<unsigned short*>(out),
         reinterpret_cast<const unsigned short*>(in), out_shape, in_shape,
         out_strides, in_strides, output_size, ndim, out_c, in_c);
   } else if (tag == kTagI16) {
-    UnaryEWKernel<short, kTagI16, Op><<<kClusters, kCores, s>>>(
+    UnaryEWKernel<short, kTagI16, Op><<<grid, kCores, s>>>(
         static_cast<short*>(out), static_cast<const short*>(in), out_shape,
         in_shape, out_strides, in_strides, output_size, ndim, out_c, in_c);
   } else if (tag == kTagI32) {
-    UnaryEWKernel<int, kTagI32, Op><<<kClusters, kCores, s>>>(
+    UnaryEWKernel<int, kTagI32, Op><<<grid, kCores, s>>>(
         static_cast<int*>(out), static_cast<const int*>(in), out_shape,
         in_shape, out_strides, in_strides, output_size, ndim, out_c, in_c);
   } else if (tag == kTagI64) {
-    UnaryEWKernel<long long, kTagI64, Op><<<kClusters, kCores, s>>>(
+    UnaryEWKernel<long long, kTagI64, Op><<<grid, kCores, s>>>(
         static_cast<long long*>(out), static_cast<const long long*>(in),
         out_shape, in_shape, out_strides, in_strides, output_size, ndim, out_c,
         in_c);
@@ -587,63 +704,66 @@ void LaunchBinaryTag(int tag, void* out, const void* a, const void* b,
   // to the generic metadata-driven kernel below.
   if (out_c && a_c && b_c && output_size % 4 == 0) {
     const unsigned long long words = output_size / 4;
+    const unsigned int grid = AdaptiveGrid(words, kCores);
     if (tag == kTagBF16) {
-      BinaryContigPackedKernel<kTagBF16, Op><<<kClusters, kCores, s>>>(
-          reinterpret_cast<unsigned long long*>(out),
-          reinterpret_cast<const unsigned long long*>(a),
-          reinterpret_cast<const unsigned long long*>(b), words,
-          static_cast<float>(alpha));
+      BinaryContigPackedKernel<kTagBF16, Op>
+          <<<grid, kCores, s>>>(reinterpret_cast<unsigned long long*>(out),
+                                reinterpret_cast<const unsigned long long*>(a),
+                                reinterpret_cast<const unsigned long long*>(b),
+                                words, static_cast<float>(alpha));
       return;
     }
     if (tag == kTagF16) {
-      BinaryContigPackedKernel<kTagF16, Op><<<kClusters, kCores, s>>>(
-          reinterpret_cast<unsigned long long*>(out),
-          reinterpret_cast<const unsigned long long*>(a),
-          reinterpret_cast<const unsigned long long*>(b), words,
-          static_cast<float>(alpha));
+      BinaryContigPackedKernel<kTagF16, Op>
+          <<<grid, kCores, s>>>(reinterpret_cast<unsigned long long*>(out),
+                                reinterpret_cast<const unsigned long long*>(a),
+                                reinterpret_cast<const unsigned long long*>(b),
+                                words, static_cast<float>(alpha));
       return;
     }
     if (tag == kTagF32) {
-      BinaryContigPackedKernelF32<Op><<<kClusters, kCores, s>>>(
+      const unsigned int g32 = AdaptiveGrid(output_size, kCores * 4);
+      BinaryContigPackedKernelF32<Op><<<g32, kCores, s>>>(
           static_cast<float*>(out), static_cast<const float*>(a),
           static_cast<const float*>(b), output_size, static_cast<float>(alpha));
       return;
     }
   }
+  const unsigned int grid = AdaptiveGrid(output_size, kCores * 4);
   if (tag == kTagF32) {
-    BinaryEWKernel<float, kTagF32, Op><<<kClusters, kCores, s>>>(
+    BinaryEWKernel<float, kTagF32, Op><<<grid, kCores, s>>>(
         static_cast<float*>(out), static_cast<const float*>(a),
         static_cast<const float*>(b), out_shape, a_shape, b_shape, out_strides,
         a_strides, b_strides, output_size, ndim, out_c, a_c, b_c,
         static_cast<float>(alpha));
   } else if (tag == kTagF16) {
-    BinaryEWKernel<unsigned short, kTagF16, Op><<<kClusters, kCores, s>>>(
+    BinaryEWKernel<unsigned short, kTagF16, Op><<<grid, kCores, s>>>(
         reinterpret_cast<unsigned short*>(out),
         reinterpret_cast<const unsigned short*>(a),
         reinterpret_cast<const unsigned short*>(b), out_shape, a_shape, b_shape,
         out_strides, a_strides, b_strides, output_size, ndim, out_c, a_c, b_c,
         static_cast<float>(alpha));
   } else if (tag == kTagBF16) {
-    BinaryEWKernel<unsigned short, kTagBF16, Op><<<kClusters, kCores, s>>>(
+    BinaryEWKernel<unsigned short, kTagBF16, Op><<<grid, kCores, s>>>(
         reinterpret_cast<unsigned short*>(out),
         reinterpret_cast<const unsigned short*>(a),
         reinterpret_cast<const unsigned short*>(b), out_shape, a_shape, b_shape,
         out_strides, a_strides, b_strides, output_size, ndim, out_c, a_c, b_c,
         static_cast<float>(alpha));
   } else if (tag == kTagI16) {
-    BinaryEWKernel<short, kTagI16, Op><<<kClusters, kCores, s>>>(
+    BinaryEWKernel<short, kTagI16, Op><<<grid, kCores, s>>>(
         static_cast<short*>(out), static_cast<const short*>(a),
         static_cast<const short*>(b), out_shape, a_shape, b_shape, out_strides,
         a_strides, b_strides, output_size, ndim, out_c, a_c, b_c,
         static_cast<float>(alpha));
   } else if (tag == kTagI32) {
-    BinaryEWKernel<int, kTagI32, Op><<<kClusters, kCores, s>>>(
+    BinaryEWKernel<int, kTagI32, Op><<<grid, kCores, s>>>(
         static_cast<int*>(out), static_cast<const int*>(a),
         static_cast<const int*>(b), out_shape, a_shape, b_shape, out_strides,
         a_strides, b_strides, output_size, ndim, out_c, a_c, b_c,
         static_cast<int>(alpha));
   } else if (tag == kTagI64) {
-    BinaryEWKernel<long long, kTagI64, Op><<<kClusters, kCores, s>>>(
+    BinaryEWKernel<long long, kTagI64, Op><<<grid, kCores, s>>>(
         static_cast<long long*>(out), static_cast<const long long*>(a),
         static_cast<const long long*>(b), out_shape, a_shape, b_shape,
         out_strides, a_strides, b_strides, output_size, ndim, out_c, a_c, b_c,

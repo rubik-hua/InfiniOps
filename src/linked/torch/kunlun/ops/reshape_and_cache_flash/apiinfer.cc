@@ -8,7 +8,6 @@
 
 #include "base/reshape_and_cache_flash.h"
 #include "linked/torch/kunlun/cache_layout.h"
-#include "native/kunlun/launch2_declarations.h"
 #include "native/kunlun/scratch_cache.h"
 
 // Vendor `libapiinfer.so` (xflashinfer_ops package) exposes
@@ -18,6 +17,20 @@
 // select the vendor's default head-major paged-cache layout.
 #include <xpu/refactor/context/newcontext.h>
 #include <xpu/refactor/core/dtype.h>
+
+namespace infini::ops {
+namespace kunlun_launch {
+
+void LaunchCopy(int element_size, void* out, const void* in, int ndim,
+                const long long* shape, const long long* in_strides,
+                const long long* out_strides, unsigned long long total,
+                void* stream);
+
+void LaunchNarrowI64ToI32(void* out, const void* in, unsigned long long total,
+                          void* stream);
+
+}  // namespace kunlun_launch
+}  // namespace infini::ops
 
 namespace infer_ops {
 

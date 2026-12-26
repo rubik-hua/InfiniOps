@@ -6,8 +6,16 @@
 
 #include "base/cast.h"
 #include "native/kunlun/elementwise_common.h"
-#include "native/kunlun/launch2_declarations.h"
 #include "native/kunlun/runtime_.h"
+
+namespace infini::ops {
+namespace kunlun_launch {
+
+void LaunchCast(int tag_in, int tag_out, void* out, const void* in,
+                unsigned long long total, void* stream);
+
+}  // namespace kunlun_launch
+}  // namespace infini::ops
 
 namespace infini::ops {
 

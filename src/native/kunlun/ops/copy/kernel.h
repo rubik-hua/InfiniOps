@@ -6,8 +6,18 @@
 #include <stdexcept>
 
 #include "base/copy.h"
-#include "native/kunlun/launch2_declarations.h"
 #include "native/kunlun/runtime_.h"
+
+namespace infini::ops {
+namespace kunlun_launch {
+
+void LaunchCopy(int element_size, void* out, const void* in, int ndim,
+                const long long* shape, const long long* in_strides,
+                const long long* out_strides, unsigned long long total,
+                void* stream);
+
+}  // namespace kunlun_launch
+}  // namespace infini::ops
 
 namespace infini::ops {
 

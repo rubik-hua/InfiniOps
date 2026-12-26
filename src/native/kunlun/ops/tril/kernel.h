@@ -5,7 +5,6 @@
 #include <stdexcept>
 
 #include "base/tril.h"
-#include "native/kunlun/launch2_declarations.h"
 #include "native/kunlun/runtime_.h"
 #include "native/kunlun/triangular_detail.h"
 

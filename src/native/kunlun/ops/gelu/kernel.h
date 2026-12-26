@@ -56,10 +56,10 @@ class Operator<Gelu, Device::Type::kKunlun> : public Gelu {
     auto* stream = static_cast<XPUStream>(stream_ ? stream_ : nullptr);
     kunlun_launch::LaunchGelu(
         detail::KunlunDtypeTag(out_type_), out.data(), input.data(),
-        reinterpret_cast<const unsigned long long*>(d_input_shape_),
         reinterpret_cast<const unsigned long long*>(d_out_shape_),
-        reinterpret_cast<const long long*>(d_input_strides_),
-        reinterpret_cast<const long long*>(d_out_strides_), output_size_, ndim_,
+        reinterpret_cast<const unsigned long long*>(d_input_shape_),
+        reinterpret_cast<const long long*>(d_out_strides_),
+        reinterpret_cast<const long long*>(d_input_strides_), output_size_, ndim_,
         is_out_contiguous_, is_input_contiguous_,
         approximate_ == "tanh" ? 1 : 0, stream);
   }

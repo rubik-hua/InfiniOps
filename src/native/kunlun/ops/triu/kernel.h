@@ -6,7 +6,6 @@
 
 #include "base/tril.h"
 #include "base/triu.h"
-#include "native/kunlun/launch2_declarations.h"
 #include "native/kunlun/runtime_.h"
 #include "native/kunlun/triangular_detail.h"
 

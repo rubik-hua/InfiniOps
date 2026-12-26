@@ -1,0 +1,117 @@
+// Kunlun XPU fused sigmoid-mul: out = input * sigmoid(gate). Input and out
+// are contiguous [rows, heads, dim]; gate may have arbitrary group/head
+// strides (attention q/gate interleave) with dim contiguous.
+#include <cmath>
+
+#include "native/kunlun/kernel_commons.h"
+
+namespace infini::ops {
+namespace sigmoid_mul_detail {
+
+template <int kTag>
+__global__ void SigmoidMulPackedKernel(
+    unsigned long long* out, const unsigned long long* input,
+    const unsigned long long* gate, unsigned long long rows,
+    unsigned long long heads, unsigned long long dq,
+    unsigned long long group_stride_q, unsigned long long head_stride_q) {
+  const unsigned long long tid =
+      (unsigned long long)cluster_id() * kCores + core_id();
+  const unsigned long long nth = (unsigned long long)cluster_num() * kCores;
+  const unsigned long long per_row = heads * dq;
+  const unsigned long long total = rows * per_row;
+  for (unsigned long long idx = tid; idx < total; idx += nth) {
+    const unsigned long long row = idx / per_row;
+    const unsigned long long rem = idx - row * per_row;
+    const unsigned long long head = rem / dq;
+    const unsigned long long q = rem - head * dq;
+    const unsigned long long gidx =
+        row * group_stride_q + head * head_stride_q + q;
+    const unsigned long long iv = input[idx];
+    const unsigned long long gv = gate[gidx];
+    unsigned long long rv = 0;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const unsigned short ib = (unsigned short)((iv >> (16 * e)) & 0xffffu);
+      const unsigned short gb = (unsigned short)((gv >> (16 * e)) & 0xffffu);
+      const float x = Dt<kTag>::ToFloat((typename Dt<kTag>::Storage)ib);
+      const float g = Dt<kTag>::ToFloat((typename Dt<kTag>::Storage)gb);
+      const float s = 1.0f / (1.0f + FastExp(-g));
+      rv |= (unsigned long long)Dt<kTag>::FromFloat(x * s) << (16 * e);
+    }
+    out[idx] = rv;
+  }
+}
+
+template <int kTag>
+__global__ void SigmoidMulKernel(
+    typename Dt<kTag>::Storage* out,
+    const typename Dt<kTag>::Storage* input,
+    const typename Dt<kTag>::Storage* gate, unsigned long long total,
+    unsigned long long heads, unsigned long long dim,
+    unsigned long long group_stride, unsigned long long head_stride) {
+  const unsigned long long tid =
+      (unsigned long long)cluster_id() * kCores + core_id();
+  const unsigned long long nth = (unsigned long long)cluster_num() * kCores;
+  const unsigned long long per_row = heads * dim;
+  for (unsigned long long idx = tid; idx < total; idx += nth) {
+    const unsigned long long row = idx / per_row;
+    const unsigned long long rem = idx - row * per_row;
+    const unsigned long long head = rem / dim;
+    const unsigned long long d = rem - head * dim;
+    const float x = Dt<kTag>::ToFloat(input[idx]);
+    const float g = Dt<kTag>::ToFloat(
+        gate[row * group_stride + head * head_stride + d]);
+    out[idx] = Dt<kTag>::FromFloat(x / (1.0f + FastExp(-g)));
+  }
+}
+
+}  // namespace sigmoid_mul_detail
+
+namespace kunlun_launch {
+void LaunchSigmoidMul(int tag, void* out, const void* input, const void* gate,
+                      unsigned long long rows, unsigned long long heads,
+                      unsigned long long dim, long long gate_group_stride,
+                      long long gate_head_stride, void* stream) {
+  if (rows == 0 || heads == 0 || dim == 0) return;
+  auto* s = static_cast<XPUStream>(stream);
+  const unsigned long long total = rows * heads * dim;
+  const bool packed = (dim % 4 == 0) && (gate_group_stride % 4 == 0) &&
+                      (gate_head_stride % 4 == 0);
+  if (packed && tag != kTagF32) {
+    const unsigned long long words = total / 4;
+    const unsigned int grid = AdaptiveGrid(words, kCores, 4u);
+    const unsigned long long dq = dim / 4;
+    const unsigned long long gs = (unsigned long long)(gate_group_stride / 4);
+    const unsigned long long hs = (unsigned long long)(gate_head_stride / 4);
+    if (tag == kTagF16) {
+      sigmoid_mul_detail::SigmoidMulPackedKernel<kTagF16>
+          <<<grid, kCores, s>>>(
+              (unsigned long long*)out, (const unsigned long long*)input,
+              (const unsigned long long*)gate, rows, heads, dq, gs, hs);
+    } else {
+      sigmoid_mul_detail::SigmoidMulPackedKernel<kTagBF16>
+          <<<grid, kCores, s>>>(
+              (unsigned long long*)out, (const unsigned long long*)input,
+              (const unsigned long long*)gate, rows, heads, dq, gs, hs);
+    }
+    return;
+  }
+  const unsigned int grid = AdaptiveGrid(total, kCores * 4);
+  const unsigned long long gs = (unsigned long long)gate_group_stride;
+  const unsigned long long hs = (unsigned long long)gate_head_stride;
+  if (tag == kTagF32) {
+    sigmoid_mul_detail::SigmoidMulKernel<kTagF32><<<grid, kCores, s>>>(
+        (float*)out, (const float*)input, (const float*)gate, total, heads, dim,
+        gs, hs);
+  } else if (tag == kTagF16) {
+    sigmoid_mul_detail::SigmoidMulKernel<kTagF16><<<grid, kCores, s>>>(
+        (unsigned short*)out, (const unsigned short*)input,
+        (const unsigned short*)gate, total, heads, dim, gs, hs);
+  } else {
+    sigmoid_mul_detail::SigmoidMulKernel<kTagBF16><<<grid, kCores, s>>>(
+        (unsigned short*)out, (const unsigned short*)input,
+        (const unsigned short*)gate, total, heads, dim, gs, hs);
+  }
+}
+}  // namespace kunlun_launch
+}  // namespace infini::ops

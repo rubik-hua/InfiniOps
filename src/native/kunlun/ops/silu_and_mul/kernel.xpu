@@ -50,31 +50,33 @@ void LaunchSiluAndMul(int tag, void* out, const void* in,
                       bool in_c, bool out_c, void* stream) {
   auto* s = static_cast<XPUStream>(stream);
   if (in_c && out_c && (cols & 3) == 0 && (tag == kTagBF16 || tag == kTagF16)) {
+    const unsigned int grid = AdaptiveGrid(rows * (cols / 4), kCores, 12u);
     if (tag == kTagBF16) {
-      SiluAndMulPackedKernel<kTagBF16><<<kClusters, kCores, s>>>(
+      SiluAndMulPackedKernel<kTagBF16><<<grid, kCores, s>>>(
           reinterpret_cast<unsigned long long*>(out),
           reinterpret_cast<const unsigned long long*>(in), rows, cols / 4);
     } else {
-      SiluAndMulPackedKernel<kTagF16><<<kClusters, kCores, s>>>(
+      SiluAndMulPackedKernel<kTagF16><<<grid, kCores, s>>>(
           reinterpret_cast<unsigned long long*>(out),
           reinterpret_cast<const unsigned long long*>(in), rows, cols / 4);
     }
     return;
   }
+  const unsigned int grid = AdaptiveGrid(rows * cols, kCores * 4);
   if (tag == kTagF32) {
-    SiluAndMulKernel<float, kTagF32><<<kClusters, kCores, s>>>(
+    SiluAndMulKernel<float, kTagF32><<<grid, kCores, s>>>(
         static_cast<float*>(out), static_cast<const float*>(in), rows, cols,
         in_row_stride, out_row_stride, in_c, out_c);
   } else if (tag == kTagF16) {
-    SiluAndMulKernel<unsigned short, kTagF16><<<kClusters, kCores, s>>>(
-        reinterpret_cast<unsigned short*>(out),
-        reinterpret_cast<const unsigned short*>(in), rows, cols, in_row_stride,
-        out_row_stride, in_c, out_c);
+    SiluAndMulKernel<unsigned short, kTagF16>
+        <<<grid, kCores, s>>>(reinterpret_cast<unsigned short*>(out),
+                              reinterpret_cast<const unsigned short*>(in), rows,
+                              cols, in_row_stride, out_row_stride, in_c, out_c);
   } else if (tag == kTagBF16) {
-    SiluAndMulKernel<unsigned short, kTagBF16><<<kClusters, kCores, s>>>(
-        reinterpret_cast<unsigned short*>(out),
-        reinterpret_cast<const unsigned short*>(in), rows, cols, in_row_stride,
-        out_row_stride, in_c, out_c);
+    SiluAndMulKernel<unsigned short, kTagBF16>
+        <<<grid, kCores, s>>>(reinterpret_cast<unsigned short*>(out),
+                              reinterpret_cast<const unsigned short*>(in), rows,
+                              cols, in_row_stride, out_row_stride, in_c, out_c);
   } else {
     // Unreachable: wrappers gate dtypes/paths before launching.
     return;

@@ -42,20 +42,21 @@ void LaunchCopy(int element_size, void* out, const void* in, int ndim,
     return;
   }
   ShapeMeta meta = MakeMeta(ndim, shape, in_strides, out_strides, total, 0);
+  const unsigned int grid = AdaptiveGrid(total, kCores * 4);
   if (element_size == 8) {
-    CopyKernel<unsigned long long><<<kClusters, kCores, s>>>(
-        static_cast<unsigned long long*>(out),
-        static_cast<const unsigned long long*>(in), meta);
+    CopyKernel<unsigned long long>
+        <<<grid, kCores, s>>>(static_cast<unsigned long long*>(out),
+                              static_cast<const unsigned long long*>(in), meta);
     return;
   }
   if (element_size == 4) {
     CopyKernel<unsigned int>
-        <<<kClusters, kCores, s>>>(static_cast<unsigned int*>(out),
-                                   static_cast<const unsigned int*>(in), meta);
+        <<<grid, kCores, s>>>(static_cast<unsigned int*>(out),
+                              static_cast<const unsigned int*>(in), meta);
   } else {
-    CopyKernel<unsigned short><<<kClusters, kCores, s>>>(
-        static_cast<unsigned short*>(out),
-        static_cast<const unsigned short*>(in), meta);
+    CopyKernel<unsigned short>
+        <<<grid, kCores, s>>>(static_cast<unsigned short*>(out),
+                              static_cast<const unsigned short*>(in), meta);
   }
 }
 }  // namespace kunlun_launch

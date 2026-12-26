@@ -16,59 +16,123 @@ template <int kTag>
 __global__ void RmsNormKernel(typename Dt<kTag>::Storage* out,
                               const typename Dt<kTag>::Storage* in,
                               const typename Dt<kTag>::Storage* w, int dim,
-                              float eps, long long in_row_stride, int rows) {
+                              float eps, long long in_inner_stride,
+                              long long in_outer_stride, int inner_rows,
+                              int rows) {
+  const bool packed_ok = (kTag != kTagF32) && (dim % 4 == 0) &&
+                         (in_inner_stride % 4 == 0) &&
+                         (in_outer_stride % 4 == 0);
   for (int row = cluster_id(); row < rows; row += cluster_num()) {
-  const unsigned long long x_base =
-      (unsigned long long)row * (unsigned long long)in_row_stride;
-  const unsigned long long y_base =
-      (unsigned long long)row * (unsigned long long)dim;
+    const int outer = inner_rows > 0 ? row / inner_rows : row;
+    const int inner = inner_rows > 0 ? row % inner_rows : 0;
+    const unsigned long long x_base =
+        (unsigned long long)outer * (unsigned long long)in_outer_stride +
+        (unsigned long long)inner * (unsigned long long)in_inner_stride;
+    const unsigned long long y_base =
+        (unsigned long long)row * (unsigned long long)dim;
 
-  float local = 0.0f;
-  for (int i = core_id(); i < dim; i += kCores) {
-    float xi = Dt<kTag>::ToFloat(in[x_base + i]);
-    local += xi * xi;
-  }
-  __shared__ float red[kCores];
-  red[core_id()] = local;
-  sync_cluster();
-  if (core_id() == 0) {
-    float ss = 0.0f;
-    for (int i = 0; i < kCores; ++i) ss += red[i];
-    red[0] = rsqrt(ss / (float)dim + eps);
-  }
-  sync_cluster();
-  const float rms = red[0];
+    float local = 0.0f;
+    if (packed_ok) {
+      typedef const unsigned long long __attribute__((address_space(1))) *
+          u64c_l;
+      const u64c_l xq = (u64c_l)(in + x_base);
+      const unsigned long long wwords = (unsigned long long)dim / 4;
+      for (unsigned long long wq = core_id(); wq < wwords; wq += kCores) {
+        const unsigned long long quad = xq[wq];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const float xi = Dt<kTag>::ToFloat(
+              (typename Dt<kTag>::Storage)((quad >> (e * 16)) & 0xffffu));
+          local += xi * xi;
+        }
+      }
+    } else {
+      for (int i = core_id(); i < dim; i += kCores) {
+        float xi = Dt<kTag>::ToFloat(in[x_base + i]);
+        local += xi * xi;
+      }
+    }
+    __shared__ float red[kCores];
+    red[core_id()] = local;
+    sync_cluster();
+    if (core_id() == 0) {
+      float ss = 0.0f;
+      for (int i = 0; i < kCores; ++i) ss += red[i];
+      red[0] = rsqrt(ss / (float)dim + eps);
+    }
+    sync_cluster();
+    const float rms = red[0];
 
-  for (int i = core_id(); i < dim; i += kCores) {
-    float xi = Dt<kTag>::ToFloat(in[x_base + i]);
-    float wi = Dt<kTag>::ToFloat(w[i]);
-    out[y_base + i] = Dt<kTag>::FromFloat(xi * wi * rms);
-  }
-  sync_cluster();
+    if (packed_ok) {
+      typedef const unsigned long long __attribute__((address_space(1))) *
+          u64c_l;
+      typedef unsigned long long __attribute__((address_space(1))) * u64w_l;
+      const u64c_l xq = (u64c_l)(in + x_base);
+      const u64c_l wq_t = (u64c_l)w;
+      u64w_l oq = (u64w_l)(out + y_base);
+      const unsigned long long wwords = (unsigned long long)dim / 4;
+      for (unsigned long long wqi = core_id(); wqi < wwords; wqi += kCores) {
+        const unsigned long long xquad = xq[wqi];
+        const unsigned long long wquad = wq_t[wqi];
+        unsigned long long rv = 0;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const float xi = Dt<kTag>::ToFloat(
+              (typename Dt<kTag>::Storage)((xquad >> (e * 16)) & 0xffffu));
+          const float wi = Dt<kTag>::ToFloat(
+              (typename Dt<kTag>::Storage)((wquad >> (e * 16)) & 0xffffu));
+          rv |= (unsigned long long)(unsigned int)Dt<kTag>::FromFloat(xi * wi *
+                                                                      rms)
+                << (e * 16);
+        }
+        oq[wqi] = rv;
+      }
+    } else {
+      for (int i = core_id(); i < dim; i += kCores) {
+        float xi = Dt<kTag>::ToFloat(in[x_base + i]);
+        float wi = Dt<kTag>::ToFloat(w[i]);
+        out[y_base + i] = Dt<kTag>::FromFloat(xi * wi * rms);
+      }
+    }
+    sync_cluster();
   }
 }
 
-
 namespace kunlun_launch {
+
+#define KUNLUN_LAUNCH(kernel, grid, cores, stream, ...) \
+  kernel<<<grid, cores, stream>>>(__VA_ARGS__)
 void LaunchRmsNorm(int tag, void* out, const void* in, const void* w,
                    unsigned int rows, int dim, float eps,
-                   long long in_row_stride, void* stream) {
+                   long long in_inner_stride, long long in_outer_stride,
+                   int inner_rows, void* stream) {
   if (rows == 0 || dim == 0) return;
-  const unsigned int grid = rows < kRowClusters ? rows : kRowClusters;
+  const bool packed_rows = (tag != kTagF32) && (dim % 4 == 0) &&
+                           (in_inner_stride % 4 == 0) &&
+                           (in_outer_stride % 4 == 0);
+  const unsigned long long work =
+      packed_rows ? (unsigned long long)rows * (unsigned long long)(dim / 4)
+                  : (unsigned long long)rows * (unsigned long long)dim;
+  const unsigned int want =
+      AdaptiveGrid(work, packed_rows ? kCores * 2 : kCores * 4);
+  unsigned int grid = rows < kRowClusters ? rows : kRowClusters;
+  if (want < grid) grid = want;
+  if (grid == 0) grid = 1;
   auto* s = static_cast<XPUStream>(stream);
   auto* o = static_cast<unsigned short*>(out);
   auto* i = static_cast<const unsigned short*>(in);
   auto* wp = static_cast<const unsigned short*>(w);
   if (tag == kTagF32) {
-    RmsNormKernel<kTagF32><<<grid, kCores, s>>>(
-        static_cast<float*>(out), static_cast<const float*>(in),
-        static_cast<const float*>(w), dim, eps, in_row_stride, (int)rows);
+    KUNLUN_LAUNCH(RmsNormKernel<kTagF32>, grid, kCores, s,
+                  static_cast<float*>(out), static_cast<const float*>(in),
+                  static_cast<const float*>(w), dim, eps, in_inner_stride,
+                  in_outer_stride, inner_rows, (int)rows);
   } else if (tag == kTagF16) {
-    RmsNormKernel<kTagF16>
-        <<<grid, kCores, s>>>(o, i, wp, dim, eps, in_row_stride, (int)rows);
+    KUNLUN_LAUNCH(RmsNormKernel<kTagF16>, grid, kCores, s, o, i, wp, dim, eps,
+                  in_inner_stride, in_outer_stride, inner_rows, (int)rows);
   } else {
-    RmsNormKernel<kTagBF16>
-        <<<grid, kCores, s>>>(o, i, wp, dim, eps, in_row_stride, (int)rows);
+    KUNLUN_LAUNCH(RmsNormKernel<kTagBF16>, grid, kCores, s, o, i, wp, dim, eps,
+                  in_inner_stride, in_outer_stride, inner_rows, (int)rows);
   }
 }
 }  // namespace kunlun_launch

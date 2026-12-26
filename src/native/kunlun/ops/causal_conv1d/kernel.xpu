@@ -1,0 +1,515 @@
+// Kunlun XPU causal conv1d (K4, state_len 3), one cluster row per
+// (request, channel). Same math as the CUDA backend: a 4-tap window mixes
+// 3 history slots from conv_state with the new tokens; the last 3 values
+// of each (request, channel) lane become the new state. cu_seqlens packing
+// is supported; slot indices address the conv-state pool. All tensors are
+// top-level pointer parameters and scalars/strides travel in a by-value
+// block (<128B, XTDK constraint) with int32 offsets.
+#include <cmath>
+#include <cstdlib>
+
+#include "native/kunlun/kernel_commons.h"
+
+namespace infini::ops {
+namespace conv1d_detail {
+
+typedef const long long __attribute__((address_space(1))) * fas1_i64c;
+typedef const int __attribute__((address_space(1))) * fas1_i32c;
+template <typename T>
+using fas1_tp = T __attribute__((address_space(1)))*;
+template <typename T>
+using fas1_ctp = const T __attribute__((address_space(1)))*;
+
+constexpr unsigned int kRowClusters = 255;
+
+struct ConvArgs {           // by-value, <128B: int32 offsets only
+  int qkv_b, qkv_t, qkv_c;  // qkv strides (batch/token/channel)
+  int out_b, out_t, out_c;  // output strides (batch/token/channel)
+  int w_c, w_k;             // weight channel/tap strides
+  int st_p, st_c, st_t;     // state strides (pool, channel, slot)
+  int bias_c;               // bias stride
+  int fs_p, fs_c, fs_t;     // final-state strides
+  int channels, tokens, requests, pool;
+  bool has_bias, packed;  // packed: cu_seqlens addressing
+  int cu_i64, init_i64, fin_i64;
+  bool act_silu;  // fuse silu on the output (GDN qkv path)
+};
+
+#define SLOT_OF(idx, i64, i) \
+  ((i64) ? (int)((fas1_i64c)(idx))[(i)] : (int)((fas1_i32c)(idx))[(i)])
+
+template <int kTag>
+__global__ void CausalConvK4Kernel(
+    const ConvArgs p, const typename Dt<kTag>::Storage* qkv,
+    const typename Dt<kTag>::Storage* weight, typename Dt<kTag>::Storage* state,
+    const typename Dt<kTag>::Storage* bias, const void* cu_seqlens,
+    const void* init_indices, const void* final_indices,
+    typename Dt<kTag>::Storage* out, typename Dt<kTag>::Storage* final_state) {
+  // Grid: one row per (request, channel); cores split the channel loop
+  // inside a request row? No — a row is one (request, channel) lane; the
+  // whole lane runs on one core (sequential taps), rows fan out over the
+  // cluster grid.
+  const int lanes = cluster_num() * kCores;
+  for (int rc = cluster_id() * kCores + core_id(); rc < p.requests * p.channels;
+       rc += lanes) {
+    const int request = rc / p.channels;
+    const int channel = rc % p.channels;
+    int begin = 0, end = p.tokens;
+    int batch = request;
+    if (p.packed && cu_seqlens != nullptr) {
+      begin = SLOT_OF(cu_seqlens, p.cu_i64, request);
+      end = SLOT_OF(cu_seqlens, p.cu_i64, request + 1);
+      batch = 0;
+      if (begin < 0 || end < begin || end > p.tokens) continue;
+    }
+    const int read = init_indices != nullptr
+                         ? SLOT_OF(init_indices, p.init_i64, request)
+                         : request;
+    if (read < 0 || read >= p.pool) continue;
+    const long long st_base =
+        (long long)read * p.st_p + (long long)channel * p.st_c;
+    const long long w_base = (long long)channel * p.w_c;
+    const long long qkv_ch =
+        (long long)batch * p.qkv_b + (long long)channel * p.qkv_c;
+    const long long out_ch =
+        (long long)batch * p.out_b + (long long)channel * p.out_c;
+    // Snapshot the initial state into registers before any store can touch
+    // the same slot (in-place update, read slot == write slot, races the
+    // trailing-state commit otherwise).
+    float st_hist[3];
+    if (p.st_t == 1 && sizeof(typename Dt<kTag>::Storage) == 2) {
+      // three contiguous taps: one u64 load (4 lanes of u16, need 3)
+      typedef unsigned long long __attribute__((address_space(1))) * fas1_u64c;
+      const unsigned long long w = ((fas1_u64c)(state + st_base))[0];
+      for (int k = 0; k < 3; ++k) {
+        const unsigned short b = (unsigned short)(w >> (16 * k));
+        // bf16 widens by <<16; fp16 has its own exponent/mantissa layout and
+        // MUST go through the half decoder (fp16-config probe: bf16-widening
+        // fp16 state bits produced inf on the decode T=1 path).
+        st_hist[k] = kTag == kTagBF16 ? ([](unsigned short bits) {
+          unsigned int bits32 = ((unsigned int)bits) << 16;
+          float f;
+          __builtin_memcpy(&f, &bits32, 4);
+          return f;
+        })(b)
+                                      : Dt<kTag>::ToFloat(b);
+      }
+    } else {
+      for (int k = 0; k < 3; ++k) {
+        st_hist[k] = Dt<kTag>::ToFloat(state[st_base + (long long)k * p.st_t]);
+      }
+    }
+    // Last three values of this request lane.  Spell out the short-request
+    // cases instead of indexing st_hist with a negative offset; XTDK mis-
+    // compiled that ternary/local-array form on the T=1 path.
+    float ns0 = st_hist[0], ns1 = st_hist[1], ns2 = st_hist[2];
+    const int ntok = end - begin;
+    if (ntok == 1) {
+      ns0 = st_hist[1];
+      ns1 = st_hist[2];
+      ns2 = Dt<kTag>::ToFloat(qkv[qkv_ch + (long long)begin * p.qkv_t]);
+    } else if (ntok == 2) {
+      ns0 = st_hist[2];
+      ns1 = Dt<kTag>::ToFloat(qkv[qkv_ch + (long long)begin * p.qkv_t]);
+      ns2 = Dt<kTag>::ToFloat(qkv[qkv_ch + (long long)(begin + 1) * p.qkv_t]);
+    } else if (ntok >= 3) {
+      ns0 = Dt<kTag>::ToFloat(qkv[qkv_ch + (long long)(end - 3) * p.qkv_t]);
+      ns1 = Dt<kTag>::ToFloat(qkv[qkv_ch + (long long)(end - 2) * p.qkv_t]);
+      ns2 = Dt<kTag>::ToFloat(qkv[qkv_ch + (long long)(end - 1) * p.qkv_t]);
+    }
+    // 4-tap weights are 4 consecutive elems per channel (8B at 2B dtypes):
+    // one u64 load replaces 4 scalar loads. Only valid for the 2B-dtype
+    // layouts where w_k == 1 (contiguous tap axis).
+    unsigned long long wq = 0;
+    const bool w_quad = (p.w_k == 1 && sizeof(typename Dt<kTag>::Storage) == 2);
+    if (w_quad) {
+      fas1_ctp<unsigned long long> wq_p =
+          (fas1_ctp<unsigned long long>)(weight + w_base);
+      wq = wq_p[0];
+    }
+    float w0, w1, w2, w3;
+    if (w_quad) {
+      w0 = Dt<kTag>::ToFloat((typename Dt<kTag>::Storage)(wq & 0xFFFFu));
+      w1 =
+          Dt<kTag>::ToFloat((typename Dt<kTag>::Storage)((wq >> 16) & 0xFFFFu));
+      w2 =
+          Dt<kTag>::ToFloat((typename Dt<kTag>::Storage)((wq >> 32) & 0xFFFFu));
+      w3 = Dt<kTag>::ToFloat((typename Dt<kTag>::Storage)(wq >> 48));
+    }
+    for (int t = begin; t < end; ++t) {
+      float acc = 0.0f;
+      // 4-tap window: positions t-3..t; history (t-3..t-1) from state.
+      for (int k = 0; k < 4; ++k) {
+        const long long pos = (long long)t - 3 + k;
+        float hist;
+        if (pos < begin) {
+          hist = st_hist[pos - begin + 3];
+        } else {
+          hist = Dt<kTag>::ToFloat(qkv[qkv_ch + (long long)pos * p.qkv_t]);
+        }
+        float wk;
+        if (w_quad) {
+          wk = k == 0 ? w0 : k == 1 ? w1 : k == 2 ? w2 : w3;
+        } else {
+          wk = Dt<kTag>::ToFloat(weight[w_base + (long long)k * p.w_k]);
+        }
+        acc += wk * hist;
+      }
+      if (p.has_bias)
+        acc += Dt<kTag>::ToFloat(bias[(long long)channel * p.bias_c]);
+      if (p.act_silu) acc = acc / (1.0f + FastExp(-acc));
+      out[out_ch + (long long)t * p.out_t] = Dt<kTag>::FromFloat(acc);
+    }
+    // Decode fast path (T == 1): fold the state commit into the main
+    // kernel. The (request, channel) row exclusively owns its state slot
+    // (st_hist was snapshotted to registers before any write), so the
+    // separate latency-bound commit launch is pure overhead for the
+    // single-token step.
+    if (sizeof(typename Dt<kTag>::Storage) == 2 && p.tokens == 1 &&
+        end - begin == 1) {
+      const int write =
+          final_indices ? SLOT_OF(final_indices, p.fin_i64, request) : request;
+      if (write >= 0 && write < p.pool) {
+        const bool indexed = final_indices != nullptr;
+        auto* target = indexed ? state : final_state;
+        const int f_p = indexed ? p.st_p : p.fs_p;
+        const int f_c = indexed ? p.st_c : p.fs_c;
+        const int f_t = indexed ? p.st_t : p.fs_t;
+        const long long fs_base =
+            (long long)write * f_p + (long long)channel * f_c;
+        target[fs_base] = Dt<kTag>::FromFloat(ns0);
+        target[fs_base + (long long)f_t] = Dt<kTag>::FromFloat(ns1);
+        target[fs_base + (long long)2 * f_t] = Dt<kTag>::FromFloat(ns2);
+      }
+    }
+  }
+}
+
+// Separate commit kernel: runs after the main kernel in stream order, so
+// writing the updated state can never race another lane's state reads
+// (in-place update, read slot == write slot). One lane per channel.
+template <int kTag>
+__global__ void ConvStateCommitKernel(const ConvArgs p,
+                                      typename Dt<kTag>::Storage* state,
+                                      const typename Dt<kTag>::Storage* qkv,
+                                      const void* cu_seqlens,
+                                      const void* init_indices,
+                                      const void* final_indices,
+                                      typename Dt<kTag>::Storage* final_state) {
+  const int lanes = cluster_num() * kCores;
+  for (int rc = cluster_id() * kCores + core_id(); rc < p.requests * p.channels;
+       rc += lanes) {
+    const int request = rc / p.channels;
+    const int channel = rc % p.channels;
+    int begin = 0, end = p.tokens;
+    if (p.packed && cu_seqlens != nullptr) {
+      begin = SLOT_OF(cu_seqlens, p.cu_i64, request);
+      end = SLOT_OF(cu_seqlens, p.cu_i64, request + 1);
+      if (begin < 0 || end < begin || end > p.tokens) continue;
+    }
+    const int read = init_indices != nullptr
+                         ? SLOT_OF(init_indices, p.init_i64, request)
+                         : request;
+    if (read < 0 || read >= p.pool) continue;
+    const bool indexed = final_indices != nullptr;
+    const int write =
+        indexed ? SLOT_OF(final_indices, p.fin_i64, request) : request;
+    if (write < 0 || write >= p.pool) continue;
+    __attribute__((address_space(1))) typename Dt<kTag>::Storage* target =
+        indexed ? state : final_state;
+    const long long st_base =
+        (long long)read * p.st_p + (long long)channel * p.st_c;
+    const long long fs_base =
+        indexed ? (long long)write * p.st_p + (long long)channel * p.st_c
+                : (long long)write * p.fs_p + (long long)channel * p.fs_c;
+    const long long fs_t = indexed ? p.st_t : p.fs_t;
+    const int batch = (p.packed && cu_seqlens != nullptr) ? 0 : request;
+    const long long qkv_ch =
+        (long long)batch * p.qkv_b + (long long)channel * p.qkv_c;
+    for (int k = 0; k < 3; ++k) {
+      const long long pos = (long long)end - 3 + k;
+      float hist;
+      if (pos < begin) {
+        // short request: the trailing window still reaches into the OLD
+        // state — snapshot it before the main kernel overwrote the slot.
+        // The main kernel already wrote the committed values for pos>=begin,
+        // and for pos<begin the old state row is untouched by any lane with
+        // the same write slot, so reading it here is safe.
+        hist = Dt<kTag>::ToFloat(
+            state[st_base + (long long)(pos - begin + 3) * p.st_t]);
+      } else {
+        hist = Dt<kTag>::ToFloat(qkv[qkv_ch + pos * p.qkv_t]);
+      }
+      target[fs_base + (long long)k * fs_t] = Dt<kTag>::FromFloat(hist);
+    }
+  }
+}
+
+}  // namespace conv1d_detail
+
+// ===========================================================================
+// Decode fast path (T == 1): 4 consecutive channels per lane, all accesses
+// u64-packed. qkv/out are [B,T,C] (channel stride 1) so 4 channels share one
+// u64; state/weight rows are [C,4] (8B per channel). This replaces ~20 scalar
+// 16-bit accesses per 4 channels with 14 u64 accesses.
+// Layout gates checked in the launcher.
+// ===========================================================================
+template <int kTag>
+__global__ void CausalConvK4PackedDecode(
+    const conv1d_detail::ConvArgs p,
+    const typename Dt<kTag>::Storage* __restrict__ qkv,
+    const typename Dt<kTag>::Storage* __restrict__ weight,
+    typename Dt<kTag>::Storage* __restrict__ state,
+    const typename Dt<kTag>::Storage* __restrict__ bias,
+    const void* __restrict__ init_indices,
+    const void* __restrict__ final_indices, const void* __restrict__ cu_seqlens,
+    typename Dt<kTag>::Storage* __restrict__ out,
+    typename Dt<kTag>::Storage* __restrict__ final_state) {
+  // 4 channels per lane; state [pool, C, 3] (st_c==3): a 4-channel window is
+  // exactly 24B = 3 u64 words (c0*6B is 8B-aligned for c0%4==0). qkv/out are
+  // [B,T,C] with T==1: 4 channel lanes = 1 u64. Weight [C,4]: 1 u64/channel.
+  const long long quads_per_req = (long long)p.channels / 4;
+  typedef const unsigned long long __attribute__((address_space(1))) * u64c;
+  typedef unsigned long long __attribute__((address_space(1))) * u64w;
+  typedef unsigned short __attribute__((address_space(1))) * u16w;
+  for (long long q = cluster_id() * kCores + core_id();
+       q < quads_per_req * (long long)p.requests;
+       q += (long long)cluster_num() * kCores) {
+    const long long request = q / quads_per_req;
+    const long long cq = q % quads_per_req;
+    const long long c0 = cq * 4;
+    const long long read_slot =
+        init_indices != nullptr
+            ? (p.init_i64 ? (long long)((const long long __attribute__((
+                                address_space(1)))*)init_indices)[request]
+                          : (long long)((const int __attribute__((
+                                address_space(1)))*)init_indices)[request])
+            : request;
+    if (read_slot < 0 || read_slot >= p.pool) continue;
+    long long token_base = (long long)request * p.qkv_b;
+    long long out_token_base = (long long)request * p.out_b;
+    if (p.packed && cu_seqlens != nullptr) {
+      const long long cu0 =
+          (p.cu_i64 ? (long long)((const long long __attribute__((
+                          address_space(1)))*)cu_seqlens)[request]
+                    : (long long)((const int __attribute__((
+                          address_space(1)))*)cu_seqlens)[request]);
+      token_base = cu0 * p.qkv_t;
+      out_token_base = cu0 * p.out_t;
+    }
+    const u64c qkv_q = (u64c)(qkv + token_base + c0);
+    const unsigned long long xq = qkv_q[0];
+    const u64c st_q = (u64c)(state + read_slot * p.st_p + c0 * p.st_c);
+    const unsigned long long s01 = st_q[0], s23 = st_q[1], s45 = st_q[2];
+    const u64c w_q = (u64c)(weight + c0 * p.w_c);
+    unsigned long long bq = 0;
+    if (p.has_bias) {
+      bq = ((const unsigned long long
+             __attribute__((address_space(1)))*)(bias + c0))[0];
+    }
+    unsigned long long oq = 0;
+    const long long write_slot =
+        final_indices != nullptr
+            ? (p.fin_i64 ? (long long)((const long long __attribute__((
+                               address_space(1)))*)final_indices)[request]
+                         : (long long)((const int __attribute__((
+                               address_space(1)))*)final_indices)[request])
+            : request;
+    unsigned short nt1[4], nt2[4], nx[4];
+#pragma unroll
+    for (int ch = 0; ch < 4; ++ch) {
+      const unsigned long long wqq = w_q[ch];
+      const float w0 =
+          Dt<kTag>::ToFloat((typename Dt<kTag>::Storage)(wqq & 0xFFFFu));
+      const float w1 = Dt<kTag>::ToFloat(
+          (typename Dt<kTag>::Storage)((wqq >> 16) & 0xFFFFu));
+      const float w2 = Dt<kTag>::ToFloat(
+          (typename Dt<kTag>::Storage)((wqq >> 32) & 0xFFFFu));
+      const float w3 =
+          Dt<kTag>::ToFloat((typename Dt<kTag>::Storage)(wqq >> 48));
+      unsigned short t[3];
+      if (ch == 0) {
+        t[0] = (unsigned short)(s01 & 0xFFFFu);
+        t[1] = (unsigned short)((s01 >> 16) & 0xFFFFu);
+        t[2] = (unsigned short)((s01 >> 32) & 0xFFFFu);
+      } else if (ch == 1) {
+        t[0] = (unsigned short)((s01 >> 48) & 0xFFFFu);
+        t[1] = (unsigned short)(s23 & 0xFFFFu);
+        t[2] = (unsigned short)((s23 >> 16) & 0xFFFFu);
+      } else if (ch == 2) {
+        t[0] = (unsigned short)((s23 >> 32) & 0xFFFFu);
+        t[1] = (unsigned short)((s23 >> 48) & 0xFFFFu);
+        t[2] = (unsigned short)(s45 & 0xFFFFu);
+      } else {
+        t[0] = (unsigned short)((s45 >> 16) & 0xFFFFu);
+        t[1] = (unsigned short)((s45 >> 32) & 0xFFFFu);
+        t[2] = (unsigned short)((s45 >> 48) & 0xFFFFu);
+      }
+      const int shift = 16 * ch;
+      const float h0 = Dt<kTag>::ToFloat((typename Dt<kTag>::Storage)t[0]);
+      const float h1 = Dt<kTag>::ToFloat((typename Dt<kTag>::Storage)t[1]);
+      const float h2 = Dt<kTag>::ToFloat((typename Dt<kTag>::Storage)t[2]);
+      const float xv = Dt<kTag>::ToFloat(
+          (typename Dt<kTag>::Storage)((xq >> shift) & 0xFFFFu));
+      float acc = w0 * h0 + w1 * h1 + w2 * h2 + w3 * xv;
+      if (p.has_bias) {
+        acc += Dt<kTag>::ToFloat(
+            (typename Dt<kTag>::Storage)((bq >> shift) & 0xFFFFu));
+      }
+      if (p.act_silu) acc = acc / (1.0f + FastExp(-acc));
+      const unsigned short xbits = (unsigned short)((xq >> shift) & 0xFFFFu);
+      oq |= (unsigned long long)(unsigned int)Dt<kTag>::FromFloat(acc) << shift;
+      nt1[ch] = t[1];
+      nt2[ch] = t[2];
+      nx[ch] = xbits;
+    }
+    // Packed state commit: 4 channels x 3 taps = 3 u64 words (8B aligned).
+    const unsigned long long o0 =
+        (unsigned long long)nt1[0] | ((unsigned long long)nt2[0] << 16) |
+        ((unsigned long long)nx[0] << 32) | ((unsigned long long)nt1[1] << 48);
+    const unsigned long long o1 =
+        (unsigned long long)nt2[1] | ((unsigned long long)nx[1] << 16) |
+        ((unsigned long long)nt1[2] << 32) | ((unsigned long long)nt2[2] << 48);
+    const unsigned long long o2 =
+        (unsigned long long)nx[2] | ((unsigned long long)nt1[3] << 16) |
+        ((unsigned long long)nt2[3] << 32) | ((unsigned long long)nx[3] << 48);
+    typedef unsigned long long __attribute__((address_space(1))) * u64w;
+    if (write_slot >= 0 && write_slot < p.pool) {
+      const bool indexed = final_indices != nullptr;
+      auto* target = indexed ? state : final_state;
+      const int f_p = indexed ? p.st_p : p.fs_p;
+      const int f_c = indexed ? p.st_c : p.fs_c;
+      u64w fst = (u64w)(target + write_slot * f_p + c0 * f_c);
+      fst[0] = o0;
+      fst[1] = o1;
+      fst[2] = o2;
+    }
+    ((u64w)(out + out_token_base + c0 * p.out_c))[0] = oq;
+  }
+}
+
+namespace kunlun_launch {
+void LaunchCausalConvK4(int tag, void* out, void* final_state, void* state,
+                        const void* qkv, const void* weight, const void* bias,
+                        const void* cu_seqlens, const void* init_indices,
+                        const void* final_indices, const int* strides,
+                        long long init_k_stride, long long final_k_stride,
+                        bool cu_i64, bool init_i64, bool fin_i64, bool packed,
+                        int channels, int tokens, int requests, int pool,
+                        bool act_silu, void* stream) {
+  if (requests == 0 || channels == 0) return;
+  auto* s = static_cast<XPUStream>(stream);
+  conv1d_detail::ConvArgs p{};
+  p.qkv_b = strides[0];
+  p.qkv_t = strides[1];
+  p.qkv_c = strides[2];
+  p.out_b = strides[15];
+  p.out_t = strides[16];
+  p.out_c = strides[17];
+  p.w_c = strides[3];
+  p.w_k = strides[5];
+  p.st_p = strides[6];
+  p.st_c = strides[7];
+  p.st_t = strides[8];
+  p.bias_c = strides[9];
+  p.fs_p = strides[12];
+  p.fs_c = strides[13];
+  p.fs_t = strides[14];
+  p.channels = channels;
+  p.tokens = tokens;
+  p.requests = requests;
+  p.pool = pool;
+  p.has_bias = bias != nullptr;
+  p.packed = packed;
+  p.cu_i64 = cu_i64;
+  p.init_i64 = init_i64;
+  p.fin_i64 = fin_i64;
+  p.act_silu = act_silu;
+  const unsigned total_rows = (unsigned)(requests * channels);
+  // Latency-bound decode step (T == 1): a huge cluster grid only pays the
+  // per-cluster launch cost (~1.3us measured) for rows that finish in a
+  // few cycles — cap the grid at 64 clusters and let lanes iterate rows.
+  const unsigned row_cap = tokens == 1 ? 12u : conv1d_detail::kRowClusters;
+  const unsigned grid = total_rows < row_cap ? total_rows : row_cap;
+  const unsigned commit_grid = ((unsigned)channels + kCores - 1) / kCores;
+  // Decode fast path folds the commit into the main kernel (see K4 tail).
+  const bool decode_fast = (tokens == 1) && (tag == kTagBF16 || tag == kTagF16);
+  // Packed 4-channel decode kernel gate: plain single-request layout only.
+  const bool packed_ok = decode_fast && strides[8] == 1 && strides[7] == 3 &&
+                         strides[2] == 1 && strides[5] == 1 && p.out_c == 1 &&
+                         strides[3] == 4 && (channels % 4 == 0) &&
+                         p.fs_c == 3 && p.fs_t == 1 && (p.fs_p & 3) == 0 &&
+                         (!p.has_bias || strides[9] == 1) &&
+                         (sizeof(typename Dt<kTagBF16>::Storage) == 2);
+  const unsigned packed_grid =
+      AdaptiveGrid((unsigned long long)(channels / 4) * requests, kCores, 12u);
+  if (packed_ok && tag == kTagBF16) {
+    CausalConvK4PackedDecode<kTagBF16><<<packed_grid, kCores, s>>>(
+        p, (const ::infini::ops::Dt<kTagBF16>::Storage*)qkv,
+        (const ::infini::ops::Dt<kTagBF16>::Storage*)weight,
+        (::infini::ops::Dt<kTagBF16>::Storage*)state,
+        (const ::infini::ops::Dt<kTagBF16>::Storage*)bias, init_indices,
+        final_indices, cu_seqlens, (::infini::ops::Dt<kTagBF16>::Storage*)out,
+        (::infini::ops::Dt<kTagBF16>::Storage*)final_state);
+    return;
+  }
+  if (packed_ok && tag == kTagF16) {
+    CausalConvK4PackedDecode<kTagF16><<<packed_grid, kCores, s>>>(
+        p, (const ::infini::ops::Dt<kTagF16>::Storage*)qkv,
+        (const ::infini::ops::Dt<kTagF16>::Storage*)weight,
+        (::infini::ops::Dt<kTagF16>::Storage*)state,
+        (const ::infini::ops::Dt<kTagF16>::Storage*)bias, init_indices,
+        final_indices, cu_seqlens, (::infini::ops::Dt<kTagF16>::Storage*)out,
+        (::infini::ops::Dt<kTagF16>::Storage*)final_state);
+    return;
+  }
+  if (tag == kTagBF16) {
+    conv1d_detail::CausalConvK4Kernel<kTagBF16><<<grid, kCores, s>>>(
+        p, (const ::infini::ops::Dt<kTagBF16>::Storage*)qkv,
+        (const ::infini::ops::Dt<kTagBF16>::Storage*)weight,
+        (::infini::ops::Dt<kTagBF16>::Storage*)state,
+        (const ::infini::ops::Dt<kTagBF16>::Storage*)bias, cu_seqlens,
+        init_indices, final_indices, (::infini::ops::Dt<kTagBF16>::Storage*)out,
+        (::infini::ops::Dt<kTagBF16>::Storage*)final_state);
+    if (!decode_fast) {
+      conv1d_detail::ConvStateCommitKernel<kTagBF16>
+          <<<commit_grid, kCores, s>>>(
+              p, (::infini::ops::Dt<kTagBF16>::Storage*)state,
+              (const ::infini::ops::Dt<kTagBF16>::Storage*)qkv, cu_seqlens,
+              init_indices, final_indices,
+              (::infini::ops::Dt<kTagBF16>::Storage*)final_state);
+    }
+  } else if (tag == kTagF16) {
+    conv1d_detail::CausalConvK4Kernel<kTagF16><<<grid, kCores, s>>>(
+        p, (const ::infini::ops::Dt<kTagF16>::Storage*)qkv,
+        (const ::infini::ops::Dt<kTagF16>::Storage*)weight,
+        (::infini::ops::Dt<kTagF16>::Storage*)state,
+        (const ::infini::ops::Dt<kTagF16>::Storage*)bias, cu_seqlens,
+        init_indices, final_indices, (::infini::ops::Dt<kTagF16>::Storage*)out,
+        (::infini::ops::Dt<kTagF16>::Storage*)final_state);
+    if (!decode_fast) {
+      conv1d_detail::ConvStateCommitKernel<kTagF16><<<commit_grid, kCores, s>>>(
+          p, (::infini::ops::Dt<kTagF16>::Storage*)state,
+          (const ::infini::ops::Dt<kTagF16>::Storage*)qkv, cu_seqlens,
+          init_indices, final_indices,
+          (::infini::ops::Dt<kTagF16>::Storage*)final_state);
+    }
+  } else {
+    conv1d_detail::CausalConvK4Kernel<kTagF32><<<grid, kCores, s>>>(
+        p, (const ::infini::ops::Dt<kTagF32>::Storage*)qkv,
+        (const ::infini::ops::Dt<kTagF32>::Storage*)weight,
+        (::infini::ops::Dt<kTagF32>::Storage*)state,
+        (const ::infini::ops::Dt<kTagF32>::Storage*)bias, cu_seqlens,
+        init_indices, final_indices, (::infini::ops::Dt<kTagF32>::Storage*)out,
+        (::infini::ops::Dt<kTagF32>::Storage*)final_state);
+    if (!decode_fast) {
+      conv1d_detail::ConvStateCommitKernel<kTagF32><<<commit_grid, kCores, s>>>(
+          p, (::infini::ops::Dt<kTagF32>::Storage*)state,
+          (const ::infini::ops::Dt<kTagF32>::Storage*)qkv, cu_seqlens,
+          init_indices, final_indices,
+          (::infini::ops::Dt<kTagF32>::Storage*)final_state);
+    }
+  }
+}
+}  // namespace kunlun_launch
+}  // namespace infini::ops

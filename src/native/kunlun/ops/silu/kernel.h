@@ -46,10 +46,10 @@ class Operator<Silu, Device::Type::kKunlun> : public Silu {
     auto* stream = static_cast<XPUStream>(stream_ ? stream_ : nullptr);
     kunlun_launch::LaunchSilu(
         detail::KunlunDtypeTag(out_type_), out.data(), input.data(),
-        reinterpret_cast<const unsigned long long*>(d_input_shape_),
         reinterpret_cast<const unsigned long long*>(d_out_shape_),
-        reinterpret_cast<const long long*>(d_input_strides_),
-        reinterpret_cast<const long long*>(d_out_strides_), output_size_, ndim_,
+        reinterpret_cast<const unsigned long long*>(d_input_shape_),
+        reinterpret_cast<const long long*>(d_out_strides_),
+        reinterpret_cast<const long long*>(d_input_strides_), output_size_, ndim_,
         is_out_contiguous_, is_input_contiguous_, stream);
   }
 

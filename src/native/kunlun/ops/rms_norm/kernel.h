@@ -2,12 +2,24 @@
 #define INFINI_OPS_KUNLUN_RMS_NORM_KERNEL_H_
 
 #include <cassert>
+#include <limits>
 #include <stdexcept>
 
 #include "base/rms_norm.h"
 #include "native/kunlun/elementwise_common.h"
-#include "native/kunlun/launch2_declarations.h"
 #include "native/kunlun/runtime_.h"
+#include "native/kunlun/vendor_infer.h"
+
+namespace infini::ops {
+namespace kunlun_launch {
+
+void LaunchRmsNorm(int tag, void* out, const void* in, const void* w,
+                   unsigned int rows, int dim, float eps,
+                   long long in_inner_stride, long long in_outer_stride,
+                   int inner_rows, void* stream);
+
+}  // namespace kunlun_launch
+}  // namespace infini::ops
 
 namespace infini::ops {
 
@@ -24,6 +36,59 @@ class Operator<RmsNorm, Device::Type::kKunlun> : public RmsNorm {
 
   bool capture_safe() const override { return true; }
 
+  struct RowLayout {
+    long long inner_stride{0};
+    long long outer_stride{0};
+    unsigned int inner_rows{1};
+    bool ok{true};
+  };
+
+  static RowLayout row_layout(const Tensor& t) {
+    RowLayout layout;
+    const std::size_t ndim = t.ndim();
+    if (ndim <= 1) {
+      return layout;
+    }
+    if (ndim == 2) {
+      layout.outer_stride = t.stride(0);
+      layout.inner_rows = 1;
+      return layout;
+    }
+    if (ndim == 3) {
+      const auto inner = t.size(1);
+      if (inner > static_cast<Tensor::Size>(std::numeric_limits<int>::max())) {
+        layout.ok = false;
+        return layout;
+      }
+      layout.outer_stride = t.stride(0);
+      layout.inner_stride = t.stride(1);
+      layout.inner_rows = static_cast<unsigned int>(inner);
+      return layout;
+    }
+    // Higher-rank inputs are supported when their leading dims collapse to
+    // uniform rows relative to stride(-2).
+    const Tensor::Stride row_stride = t.stride(ndim - 2);
+    unsigned long long rows_below =
+        static_cast<unsigned long long>(t.size(ndim - 2));
+    for (std::size_t i = ndim - 2; i-- > 0;) {
+      if (t.size(i) > 1 &&
+          t.stride(i) != static_cast<Tensor::Stride>(rows_below) * row_stride) {
+        layout.ok = false;
+        return layout;
+      }
+      rows_below *= static_cast<unsigned long long>(t.size(i));
+    }
+    if (rows_below >
+        static_cast<unsigned long long>(std::numeric_limits<int>::max())) {
+      layout.ok = false;
+      return layout;
+    }
+    layout.inner_stride = row_stride;
+    layout.outer_stride = 0;
+    layout.inner_rows = static_cast<unsigned int>(rows_below);
+    return layout;
+  }
+
   static bool supports(const Tensor input, const Tensor weight, float eps,
                        Tensor out) {
     (void)weight;
@@ -36,15 +101,11 @@ class Operator<RmsNorm, Device::Type::kKunlun> : public RmsNorm {
       default:
         return false;
     }
-    // Same uniform-row contract the operator asserts: the row-walk kernel
-    // computes row r's base as r * row_stride, valid only when the outer
-    // dims tile back-to-back (rank>=3, both sides).
-    const auto uniform_rows = [](const Tensor& t) {
-      return t.ndim() < 3 ||
-             t.stride(t.ndim() - 2) ==
-                 static_cast<Tensor::Stride>(t.size(t.ndim() - 1));
-    };
-    return uniform_rows(input) && uniform_rows(out);
+    if (input.ndim() == 0 || input.strides().back() != 1 ||
+        !out.IsContiguous() || weight.stride(0) != 1) {
+      return false;
+    }
+    return row_layout(input).ok && row_layout(out).ok;
   }
 
   void operator()(const Tensor input, const Tensor weight, float eps,
@@ -52,16 +113,30 @@ class Operator<RmsNorm, Device::Type::kKunlun> : public RmsNorm {
     if (batch_size_ == 0 || dim_ == 0) {
       return;
     }
-    const Tensor::Stride row_stride =
-        input_strides_.size() >= 2 ? input_strides_[input_strides_.size() - 2]
-                                   : 0;
-    // Same uniform-row contract as softmax: the row-walk kernel computes
-    // row r's base as r * row_stride, valid only when the outer dims tile
-    // back-to-back. Reject non-uniform layouts instead of misreading them.
-    assert((out_shape_.size() < 3 ||
-            row_stride == static_cast<Tensor::Stride>(dim_)) &&
-           "kunlun rms_norm: outer dims must fold to uniform rows "
-           "(contiguous outer layout)");
+    RowLayout layout;
+    if (input_shape_.size() <= 1) {
+      layout = RowLayout{};
+    } else if (input_shape_.size() == 2) {
+      layout.outer_stride = input_strides_[0];
+    } else if (input_shape_.size() == 3) {
+      layout.outer_stride = input_strides_[0];
+      layout.inner_stride = input_strides_[1];
+      layout.inner_rows = static_cast<unsigned int>(input_shape_[1]);
+    } else {
+      const Tensor::Stride row_stride = input_strides_[input_shape_.size() - 2];
+      unsigned long long rows_below = static_cast<unsigned long long>(
+          input_shape_[input_shape_.size() - 2]);
+      for (std::size_t i = input_shape_.size() - 2; i-- > 0;) {
+        assert((input_shape_[i] <= 1 ||
+                input_strides_[i] ==
+                    static_cast<Tensor::Stride>(rows_below) * row_stride) &&
+               "kunlun rms_norm: outer dims must fold to uniform rows");
+        rows_below *= static_cast<unsigned long long>(input_shape_[i]);
+      }
+      layout.inner_stride = row_stride;
+      layout.inner_rows = static_cast<unsigned int>(rows_below);
+    }
+    const long long row_stride = layout.inner_stride;
 
     auto* stream = static_cast<XPUStream>(stream_ ? stream_ : nullptr);
     const int tag = detail::KunlunDtypeTag(out.dtype());
@@ -78,9 +153,32 @@ class Operator<RmsNorm, Device::Type::kKunlun> : public RmsNorm {
       rows = out_shape_.size() == 2 ? out_shape_[0] : 1;
     }
 
+    if ((tag == kunlun_vendor::kTagF16 || tag == kunlun_vendor::kTagBF16) &&
+        rows > 0 && dim_ > 0 && input.dtype() == out.dtype() &&
+        weight.dtype() == out.dtype() && weight.ndim() == 1 &&
+        weight.stride(0) == 1 && input.IsContiguous() && out.IsContiguous()) {
+      auto* ctx = kunlun_vendor::BindStream(stream);
+      if (ctx != nullptr) {
+        const int rc =
+            tag == kunlun_vendor::kTagF16
+                ? vendor_rms_layer_norm_f16(
+                      ctx, input.data(), out.data(), static_cast<int64_t>(rows),
+                      static_cast<int64_t>(dim_), eps, weight.data(), nullptr,
+                      nullptr, false, false, false)
+                : vendor_rms_layer_norm_bf16(
+                      ctx, input.data(), out.data(), static_cast<int64_t>(rows),
+                      static_cast<int64_t>(dim_), eps, weight.data(), nullptr,
+                      nullptr, false, false, false);
+        if (rc == 0) {
+          return;
+        }
+      }
+    }
+
     kunlun_launch::LaunchRmsNorm(tag, out.data(), input.data(), weight.data(),
                                  (unsigned int)rows, (int)dim_, eps,
-                                 (long long)row_stride, stream);
+                                 layout.inner_stride, layout.outer_stride,
+                                 static_cast<int>(layout.inner_rows), stream);
   }
 };
 

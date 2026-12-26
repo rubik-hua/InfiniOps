@@ -139,8 +139,8 @@ class RecurrentGatedDeltaRule : public Operator<RecurrentGatedDeltaRule> {
     const auto &q = *a[0], &k = *a[1], &v = *a[2], &g = *a[3], &beta = *a[4],
                &state = *a[5], &out = *a[8];
     assert(floating(q.dtype()) && floating(g.dtype()) &&
-           beta.dtype() == g.dtype() &&
-           "recurrent delta data/gates support F16/BF16/F32");
+           beta.dtype() == g.dtype() && floating(state.dtype()) &&
+           "recurrent delta data/gates/state support F16/BF16/F32");
     assert(q.ndim() == 4 && k.shape() == q.shape() && v.ndim() == 4 &&
            out.shape() == v.shape() && state.ndim() == 4 && g.ndim() == 3 &&
            beta.shape() == g.shape() && "recurrent delta rank/shape mismatch");
@@ -165,6 +165,9 @@ class RecurrentGatedDeltaRule : public Operator<RecurrentGatedDeltaRule> {
                 (a[i]->dtype() == DataType::kInt32 ||
                  a[i]->dtype() == DataType::kInt64)) &&
                "recurrent delta indices require contiguous I32/I64 B-vector");
+      } else if (i == 5) {
+        assert(floating(a[i]->dtype()) &&
+               "recurrent delta state dtype must be floating");
       } else if (i != 3 && i != 4) {
         assert(a[i]->dtype() == q.dtype() &&
                "recurrent delta data dtype mismatch");

@@ -6,8 +6,21 @@
 
 #include "base/argmax.h"
 #include "native/kunlun/elementwise_common.h"
-#include "native/kunlun/launch2_declarations.h"
 #include "native/kunlun/runtime_.h"
+#include "native/kunlun/scratch_cache.h"
+
+namespace infini::ops {
+namespace kunlun_launch {
+
+void LaunchArgmaxTwoStage(int tag, void* out, const void* in, int dim,
+                          void* partial_val, void* partial_idx,
+                          unsigned int splits, void* stream);
+
+void LaunchArgmax(int tag, void* out, const void* in, unsigned int rows,
+                  int dim, long long row_stride, void* stream);
+
+}  // namespace kunlun_launch
+}  // namespace infini::ops
 
 namespace infini::ops {
 
@@ -47,6 +60,24 @@ class Operator<Argmax, Device::Type::kKunlun> : public Argmax {
     const unsigned long long rows =
         input.ndim() == 2 ? (unsigned long long)input.shape()[0] : 1ULL;
     const int width = (int)input.shape().back();
+    // Large single-row reductions (LM-head vocab) spread across clusters
+    // with a two-stage reduction; the single-cluster kernel is ~50x slower
+    // at vocab=248320.
+    if (rows == 1 && width >= 8192) {
+      unsigned int splits = 12u;
+      if (splits > 255u) splits = 255u;
+      if (splits > (unsigned int)width) splits = (unsigned int)width;
+      if (splits < 1u) splits = 1u;
+      void* pv = kunlun_scratch::Acquire(stream, splits * sizeof(unsigned int),
+                                         "argmax_pv");
+      int* pi = static_cast<int*>(
+          kunlun_scratch::Acquire(stream, splits * sizeof(int), "argmax_pi"));
+      if (pv != nullptr && pi != nullptr) {
+        kunlun_launch::LaunchArgmaxTwoStage(tag, out.data(), input.data(),
+                                            width, pv, pi, splits, stream);
+        return;
+      }
+    }
     kunlun_launch::LaunchArgmax(tag, out.data(), input.data(),
                                 (unsigned int)rows, width, (long long)width,
                                 stream);

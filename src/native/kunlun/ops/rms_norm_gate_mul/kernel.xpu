@@ -1,0 +1,150 @@
+// Kunlun XPU fused rms_norm * gated activation kernel + launcher.
+#include "native/kunlun/kernel_commons.h"
+
+namespace infini::ops {
+namespace rms_gate_detail {
+
+constexpr unsigned int kRowClusters = 255;
+
+template <int kTag>
+__global__ void RmsNormGateMulKernel(typename Dt<kTag>::Storage* out,
+                                     const typename Dt<kTag>::Storage* in,
+                                     const typename Dt<kTag>::Storage* w,
+                                     const typename Dt<kTag>::Storage* gate,
+                                     int dim, float eps, long long w_stride,
+                                     long long g_group_stride,
+                                     long long g_head_stride, int heads,
+                                     int rows, bool sigmoid_gate, bool packed) {
+  for (int row = cluster_id(); row < rows; row += cluster_num()) {
+    const long long in_base = (long long)row * (long long)dim;
+    const int group = row / heads;
+    const int head = row % heads;
+    const long long gate_base =
+        (long long)group * g_group_stride + (long long)head * g_head_stride;
+
+    float local = 0.0f;
+    if (packed) {
+      typedef const unsigned long long __attribute__((address_space(1))) *
+          u64c_l;
+      const u64c_l xq = (u64c_l)(in + in_base);
+      const int words = dim / 4;
+      for (int wi = core_id(); wi < words; wi += kCores) {
+        const unsigned long long quad = xq[wi];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const float xi = Dt<kTag>::ToFloat(
+              (typename Dt<kTag>::Storage)((quad >> (e * 16)) & 0xffffu));
+          local += xi * xi;
+        }
+      }
+    } else {
+      for (int i = core_id(); i < dim; i += kCores) {
+        const float xi = Dt<kTag>::ToFloat(in[in_base + i]);
+        local += xi * xi;
+      }
+    }
+    __shared__ float red[kCores];
+    red[core_id()] = local;
+    sync_cluster();
+    if (core_id() == 0) {
+      float ss = 0.0f;
+      for (int i = 0; i < kCores; ++i) ss += red[i];
+      red[0] = rsqrt(ss / (float)dim + eps);
+    }
+    sync_cluster();
+    const float rms = red[0];
+
+    if (packed) {
+      typedef const unsigned long long __attribute__((address_space(1))) *
+          u64c_l;
+      typedef unsigned long long __attribute__((address_space(1))) * u64w_l;
+      const u64c_l xq = (u64c_l)(in + in_base);
+      const u64c_l gq = (u64c_l)(gate + gate_base);
+      const u64c_l wq = (u64c_l)w;
+      u64w_l oq = (u64w_l)(out + in_base);
+      const int words = dim / 4;
+      for (int wi = core_id(); wi < words; wi += kCores) {
+        const unsigned long long xquad = xq[wi];
+        const unsigned long long gquad = gq[wi];
+        const unsigned long long wquad = wq[wi];
+        unsigned long long rv = 0;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const float xi = Dt<kTag>::ToFloat(
+              (typename Dt<kTag>::Storage)((xquad >> (e * 16)) & 0xffffu));
+          const float wi_f = Dt<kTag>::ToFloat(
+              (typename Dt<kTag>::Storage)((wquad >> (e * 16)) & 0xffffu));
+          const float gv = Dt<kTag>::ToFloat(
+              (typename Dt<kTag>::Storage)((gquad >> (e * 16)) & 0xffffu));
+          const float act = sigmoid_gate ? 1.0f / (1.0f + FastExp(-gv))
+                                         : gv / (1.0f + FastExp(-gv));
+          rv |= (unsigned long long)(unsigned int)Dt<kTag>::FromFloat(
+                    xi * wi_f * rms * act)
+                << (e * 16);
+        }
+        oq[wi] = rv;
+      }
+    } else {
+      for (int i = core_id(); i < dim; i += kCores) {
+        const float xi = Dt<kTag>::ToFloat(in[in_base + i]);
+        const float wf = Dt<kTag>::ToFloat(w[(long long)i * w_stride]);
+        const float gv = Dt<kTag>::ToFloat(gate[gate_base + i]);
+        const float act = sigmoid_gate ? 1.0f / (1.0f + FastExp(-gv))
+                                       : gv / (1.0f + FastExp(-gv));
+        out[in_base + i] = Dt<kTag>::FromFloat(xi * wf * rms * act);
+      }
+    }
+    sync_cluster();
+  }
+}
+
+}  // namespace rms_gate_detail
+
+namespace kunlun_launch {
+void LaunchRmsNormGateMul(int tag, void* out, const void* in, const void* w,
+                          const void* gate, unsigned int rows, int dim,
+                          int heads, long long w_stride,
+                          long long gate_group_stride,
+                          long long gate_head_stride, float eps,
+                          bool sigmoid_gate, void* stream) {
+  if (rows == 0 || dim == 0 || heads <= 0) return;
+  auto* s = static_cast<XPUStream>(stream);
+  const bool packed = (tag == kTagBF16 || tag == kTagF16) && (dim % 4 == 0) &&
+                      w_stride == 1 && (gate_group_stride % 4 == 0) &&
+                      (gate_head_stride % 4 == 0);
+  const unsigned long long work =
+      packed ? (unsigned long long)rows * (unsigned long long)(dim / 4)
+             : (unsigned long long)rows * (unsigned long long)dim;
+  const unsigned int want =
+      AdaptiveGrid(work, packed ? kCores * 2 : kCores * 4);
+  unsigned int grid = rows < rms_gate_detail::kRowClusters
+                          ? rows
+                          : rms_gate_detail::kRowClusters;
+  if (want < grid) grid = want;
+  if (grid == 0) grid = 1;
+  if (tag == kTagBF16) {
+    rms_gate_detail::RmsNormGateMulKernel<kTagBF16><<<grid, kCores, s>>>(
+        static_cast<unsigned short*>(out),
+        static_cast<const unsigned short*>(in),
+        static_cast<const unsigned short*>(w),
+        static_cast<const unsigned short*>(gate), dim, eps, w_stride,
+        gate_group_stride, gate_head_stride, heads, (int)rows, sigmoid_gate,
+        packed);
+  } else if (tag == kTagF16) {
+    rms_gate_detail::RmsNormGateMulKernel<kTagF16><<<grid, kCores, s>>>(
+        static_cast<unsigned short*>(out),
+        static_cast<const unsigned short*>(in),
+        static_cast<const unsigned short*>(w),
+        static_cast<const unsigned short*>(gate), dim, eps, w_stride,
+        gate_group_stride, gate_head_stride, heads, (int)rows, sigmoid_gate,
+        packed);
+  } else {
+    rms_gate_detail::RmsNormGateMulKernel<kTagF32><<<grid, kCores, s>>>(
+        static_cast<float*>(out), static_cast<const float*>(in),
+        static_cast<const float*>(w), static_cast<const float*>(gate), dim, eps,
+        w_stride, gate_group_stride, gate_head_stride, heads, (int)rows,
+        sigmoid_gate, false);
+  }
+}
+}  // namespace kunlun_launch
+}  // namespace infini::ops

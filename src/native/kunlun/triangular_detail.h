@@ -4,8 +4,19 @@
 #include <cassert>
 
 #include "base/tril.h"
-#include "native/kunlun/launch2_declarations.h"
 #include "native/kunlun/runtime_.h"
+
+namespace infini::ops {
+namespace kunlun_launch {
+
+void LaunchTriangular(bool upper, int element_size, void* out, const void* in,
+                      int ndim, const long long* shape,
+                      const long long* in_strides, const long long* out_strides,
+                      int rows, unsigned long long total, int diagonal,
+                      void* stream);
+
+}  // namespace kunlun_launch
+}  // namespace infini::ops
 
 namespace infini::ops {
 

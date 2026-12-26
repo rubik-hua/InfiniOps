@@ -6,6 +6,7 @@
 #include "native/kunlun/elementwise_common.h"
 #include "native/kunlun/ops/add/kernel.h"  // detail::KunlunDtypeTag
 #include "native/kunlun/runtime_.h"
+#include "native/kunlun/vendor_infer.h"
 
 namespace infini::ops {
 
@@ -73,6 +74,27 @@ class Operator<SiluAndMul, Device::Type::kKunlun> : public SiluAndMul {
 
     auto* stream = static_cast<XPUStream>(stream_ ? stream_ : nullptr);
     const int tag = detail::KunlunDtypeTag(out_type_);
+    // Vendor vectorized swiglu fast path for contiguous [rows, 2N] inputs.
+    if (is_input_contiguous_ && is_out_contiguous_ &&
+        (tag == kunlun_vendor::kTagBF16 || tag == kunlun_vendor::kTagF16) &&
+        hidden_size_ > 0 && output_size_ % hidden_size_ == 0) {
+      const long rows = static_cast<long>(output_size_ / hidden_size_);
+      const long cols2 = static_cast<long>(hidden_size_ * 2);
+      std::vector<long> shape{rows, cols2};
+      auto* ctx = kunlun_vendor::BindStream(stream);
+      if (ctx != nullptr) {
+        const int rc = tag == kunlun_vendor::kTagBF16
+                           ? vendor_swiglu_bf16(
+                                 ctx, input.data(), nullptr, out.data(), shape,
+                                 /*axis=*/1, /*turn=*/true, 0.0f, 0)
+                           : vendor_swiglu_f16(
+                                 ctx, input.data(), nullptr, out.data(), shape,
+                                 /*axis=*/1, /*turn=*/true, 0.0f, 0);
+        if (rc == 0) {
+          return;
+        }
+      }
+    }
     // Fast row-stride path only valid when there is a single row dim
     // (ndim==2): with more outer dims the uniform input_strides_[0] step
     // ignores middle-dim strides. Everything else goes to the Nd kernel.

@@ -56,6 +56,138 @@ __global__ void ArgmaxKernel(long long* out,
   }
 }
 
+__device__ __forceinline__ unsigned int OrderedKey16(unsigned short bits) {
+  const unsigned int b = (unsigned int)bits & 0xFFFFu;
+  return (b & 0x8000u) ? ((~b) & 0xFFFFu) : (b | 0x8000u);
+}
+
+template <int kTag>
+__device__ __forceinline__ unsigned int OrderedKeyRaw(
+    const typename Dt<kTag>::Storage raw) {
+  if (kTag == kTagF32) {
+    unsigned int bits;
+    __builtin_memcpy(&bits, &raw, sizeof(bits));
+    return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+  }
+  return OrderedKey16((unsigned short)raw);
+}
+
+template <int kTag>
+__global__ void ArgmaxPartialKernel(unsigned int* part_key, int* part_idx,
+                                    const typename Dt<kTag>::Storage* in,
+                                    int dim, int splits, int chunk) {
+  const int split = (int)cluster_id();
+  const int begin = split * chunk;
+  int end = begin + chunk;
+  if (end > dim) end = dim;
+  unsigned int best_key = 0u;
+  int best_idx = dim;
+  if (begin < end) {
+    bool packed_words = false;
+    if (kTag != kTagF32) {
+      // Packed 4 x 16-bit path (8B aligned input).
+      const bool aligned =
+          (((unsigned long long)in) & 7ull) == 0ull && ((begin & 3) == 0);
+      if (aligned) {
+        packed_words = true;
+        const int word_end = end >> 2;
+        typedef const unsigned long long __attribute__((address_space(1))) *
+            u64c;
+        const u64c words = (u64c)in;
+        for (int w = (begin >> 2) + (int)core_id(); w < word_end;
+             w += (int)kCores) {
+          const unsigned long long quad = words[w];
+          const int base = w << 2;
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const unsigned int bits =
+                (unsigned int)((quad >> (e * 16)) & 0xFFFFu);
+            const unsigned int key = OrderedKey16((unsigned short)bits);
+            if (key > best_key) {
+              best_key = key;
+              best_idx = base + e;
+            }
+          }
+        }
+      }
+    }
+    if (!packed_words) {
+      for (int i = begin + (int)core_id(); i < end; i += (int)kCores) {
+        const unsigned int key = OrderedKeyRaw<kTag>(in[i]);
+        if (key > best_key) {
+          best_key = key;
+          best_idx = i;
+        }
+      }
+    } else {
+      // Scalar tail elements that were not covered by the packed word loop.
+      const int tail_start = (end >> 2) << 2;
+      if (tail_start < end && core_id() == 0) {
+        for (int i = tail_start; i < end; ++i) {
+          const unsigned int key = OrderedKeyRaw<kTag>(in[i]);
+          if (key > best_key) {
+            best_key = key;
+            best_idx = i;
+          }
+        }
+      }
+    }
+  }
+  __shared__ unsigned int best_key_s[kCores];
+  __shared__ int best_idx_s[kCores];
+  best_key_s[core_id()] = best_key;
+  best_idx_s[core_id()] = best_idx;
+  sync_cluster();
+  if (core_id() == 0) {
+    unsigned int bk = best_key_s[0];
+    int bi = best_idx_s[0];
+    for (int i = 1; i < (int)kCores; ++i) {
+      const unsigned int k2 = best_key_s[i];
+      const int i2 = best_idx_s[i];
+      if (k2 > bk || (k2 == bk && i2 < bi)) {
+        bk = k2;
+        bi = i2;
+      }
+    }
+    part_key[split] = bk;
+    part_idx[split] = bi;
+  }
+  sync_cluster();
+}
+
+__global__ void ArgmaxReduceKernel(long long* out, const unsigned int* part_key,
+                                   const int* part_idx, int splits) {
+  unsigned int best_key = 0u;
+  int best_idx = 0x7FFFFFFF;
+  for (int s = (int)core_id(); s < splits; s += (int)kCores) {
+    const unsigned int k2 = part_key[s];
+    const int i2 = part_idx[s];
+    if (k2 > best_key) {
+      best_key = k2;
+      best_idx = i2;
+    }
+  }
+  __shared__ unsigned int best_key_s[kCores];
+  __shared__ int best_idx_s[kCores];
+  best_key_s[core_id()] = best_key;
+  best_idx_s[core_id()] = best_idx;
+  sync_cluster();
+  if (core_id() == 0) {
+    unsigned int bk = best_key_s[0];
+    int bi = best_idx_s[0];
+    for (int i = 1; i < (int)kCores; ++i) {
+      const unsigned int k2 = best_key_s[i];
+      const int i2 = best_idx_s[i];
+      if (k2 > bk || (k2 == bk && i2 < bi)) {
+        bk = k2;
+        bi = i2;
+      }
+    }
+    out[0] = (long long)bi;
+  }
+  sync_cluster();
+}
+
 namespace kunlun_launch {
 void LaunchArgmax(int tag, void* out, const void* in, unsigned int rows,
                   int dim, long long row_stride, void* stream) {
@@ -72,6 +204,30 @@ void LaunchArgmax(int tag, void* out, const void* in, unsigned int rows,
   } else {
     ArgmaxKernel<kTagBF16><<<grid, kCores, s>>>(o, i, dim, row_stride, rows);
   }
+}
+
+void LaunchArgmaxTwoStage(int tag, void* out, const void* in, int dim,
+                          void* partial_val, void* partial_idx,
+                          unsigned int splits, void* stream) {
+  if (dim <= 0 || splits == 0) return;
+  auto* s = static_cast<XPUStream>(stream);
+  auto* pv = static_cast<unsigned int*>(partial_val);
+  auto* pi = static_cast<int*>(partial_idx);
+  auto* o = static_cast<long long*>(out);
+  auto* i = static_cast<const unsigned short*>(in);
+  int chunk = (dim + (int)splits - 1) / (int)splits;
+  chunk = (chunk + 3) & ~3;
+  if (tag == kTagF32) {
+    ArgmaxPartialKernel<kTagF32><<<splits, kCores, s>>>(
+        pv, pi, static_cast<const float*>(in), dim, (int)splits, chunk);
+  } else if (tag == kTagF16) {
+    ArgmaxPartialKernel<kTagF16>
+        <<<splits, kCores, s>>>(pv, pi, i, dim, (int)splits, chunk);
+  } else {
+    ArgmaxPartialKernel<kTagBF16>
+        <<<splits, kCores, s>>>(pv, pi, i, dim, (int)splits, chunk);
+  }
+  ArgmaxReduceKernel<<<1, kCores, s>>>(o, pv, pi, (int)splits);
 }
 }  // namespace kunlun_launch
 

@@ -6,8 +6,17 @@
 
 #include "base/embedding.h"
 #include "native/kunlun/elementwise_common.h"
-#include "native/kunlun/launch2_declarations.h"  // KunlunDtypeTag
 #include "native/kunlun/runtime_.h"
+
+namespace infini::ops {
+namespace kunlun_launch {
+
+void LaunchEmbedding(int tag, int index_is_64, void* out, const void* indices,
+                     const void* w, unsigned long long total, int emb_dim,
+                     unsigned long long vocab, void* stream);
+
+}  // namespace kunlun_launch
+}  // namespace infini::ops
 
 namespace infini::ops {
 

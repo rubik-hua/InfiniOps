@@ -7,10 +7,29 @@
 
 #include "base/sigmoid.h"
 #include "native/kunlun/elementwise_common.h"
-#include "native/kunlun/launch2_declarations.h"
 #include "native/kunlun/ops/relu/kernel.h"  // detail::KunlunUploadUnaryMeta
 #include "native/kunlun/runtime_.h"
 #include "native/kunlun/runtime_utils.h"
+
+namespace infini::ops {
+namespace kunlun_launch {
+
+void LaunchSigmoid(int tag, void* out, const void* in, unsigned long long total,
+                   void* stream);
+
+void LaunchSigmoidRows(int tag, void* out, const void* in,
+                       unsigned long long rows, unsigned long long cols,
+                       long long in_row_stride, long long out_row_stride,
+                       void* stream);
+
+void LaunchSigmoidStrided(
+    int tag, void* out, const void* in, const unsigned long long* out_shape,
+    const unsigned long long* in_shape, const long long* out_strides,
+    const long long* in_strides, unsigned long long output_size,
+    unsigned long long ndim, bool out_c, bool in_c, void* stream);
+
+}  // namespace kunlun_launch
+}  // namespace infini::ops
 
 namespace infini::ops {
 
@@ -64,6 +83,30 @@ class Operator<Sigmoid, Device::Type::kKunlun> : public Sigmoid {
       kunlun_launch::LaunchSigmoid(tag, out.data(), input.data(),
                                    (unsigned long long)output_size_, stream);
       return;
+    }
+    if ((tag == detail::KunlunDtypeTag(DataType::kFloat16) ||
+         tag == detail::KunlunDtypeTag(DataType::kBFloat16)) &&
+        input.ndim() >= 2 && input.ndim() <= 8 && out.ndim() == input.ndim()) {
+      bool outer_one = true;
+      for (std::size_t i = 0; i + 2 < input.ndim(); ++i) {
+        if (input.size(i) != 1 || out.size(i) != 1) {
+          outer_one = false;
+          break;
+        }
+      }
+      const std::size_t nd = input.ndim();
+      const long long cols = static_cast<long long>(input.size(nd - 1));
+      const long long rows = static_cast<long long>(input.size(nd - 2));
+      const long long in_rs = static_cast<long long>(input.stride(nd - 2));
+      const long long out_rs = static_cast<long long>(out.stride(nd - 2));
+      if (outer_one && cols % 4 == 0 && input.stride(nd - 1) == 1 &&
+          out.stride(nd - 1) == 1 && in_rs % 4 == 0 && out_rs % 4 == 0) {
+        kunlun_launch::LaunchSigmoidRows(tag, out.data(), input.data(),
+                                         static_cast<unsigned long long>(rows),
+                                         static_cast<unsigned long long>(cols),
+                                         in_rs, out_rs, stream);
+        return;
+      }
     }
     if (ndim_ > 8) {
       assert(false && "kunlun sigmoid: rank exceeds 8");

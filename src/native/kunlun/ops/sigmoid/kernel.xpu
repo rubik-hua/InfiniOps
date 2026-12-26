@@ -1,4 +1,5 @@
-// Kunlun XPU sigmoid: flat + strided paths (strided reuses the generic elementwise
+// Kunlun XPU sigmoid: flat + strided paths (strided reuses the generic
+// elementwise
 #include "native/kunlun/kernel_commons.h"
 
 namespace infini::ops {
@@ -15,10 +16,9 @@ __global__ void SigmoidKernel(typename Dt<kTag>::Storage* out,
   const unsigned long long nth = (unsigned long long)cluster_num() * kCores;
   for (unsigned long long i = tid; i < total; i += nth) {
     float x = Dt<kTag>::ToFloat(in[i]);
-    out[i] = Dt<kTag>::FromFloat(1.0f / (1.0f + exp(-x)));
+    out[i] = Dt<kTag>::FromFloat(1.0f / (1.0f + FastExp(-x)));
   }
 }
-
 
 namespace kunlun_launch {
 void LaunchSigmoid(int tag, void* out, const void* in, unsigned long long total,
@@ -26,13 +26,14 @@ void LaunchSigmoid(int tag, void* out, const void* in, unsigned long long total,
   auto* s = static_cast<XPUStream>(stream);
   auto* o = static_cast<unsigned short*>(out);
   auto* i = static_cast<const unsigned short*>(in);
+  const unsigned int grid = AdaptiveGrid(total, kCores * 4);
   if (tag == kTagF32) {
-    SigmoidKernel<kTagF32><<<kClusters, kCores, s>>>(
+    SigmoidKernel<kTagF32><<<grid, kCores, s>>>(
         static_cast<float*>(out), static_cast<const float*>(in), total);
   } else if (tag == kTagF16) {
-    SigmoidKernel<kTagF16><<<kClusters, kCores, s>>>(o, i, total);
+    SigmoidKernel<kTagF16><<<grid, kCores, s>>>(o, i, total);
   } else {
-    SigmoidKernel<kTagBF16><<<kClusters, kCores, s>>>(o, i, total);
+    SigmoidKernel<kTagBF16><<<grid, kCores, s>>>(o, i, total);
   }
 }
 
@@ -41,10 +42,59 @@ void LaunchSigmoidStrided(
     const unsigned long long* in_shape, const long long* out_strides,
     const long long* in_strides, unsigned long long output_size,
     unsigned long long ndim, bool out_c, bool in_c, void* stream) {
-  LaunchUnaryTag<SigmoidF>(tag, out, in, out_shape, in_shape,
-                                  out_strides, in_strides, output_size, ndim,
-                                  out_c, in_c, stream);
+  LaunchUnaryTag<SigmoidF>(tag, out, in, out_shape, in_shape, out_strides,
+                           in_strides, output_size, ndim, out_c, in_c, stream);
 }
+template <int kTag>
+__global__ void SigmoidRowsPackedKernel(unsigned long long* out,
+                                        const unsigned long long* in,
+                                        unsigned long long rows,
+                                        unsigned long long words,
+                                        unsigned long long in_row_words,
+                                        unsigned long long out_row_words) {
+  const unsigned long long tid =
+      (unsigned long long)cluster_id() * kCores + core_id();
+  const unsigned long long nth = (unsigned long long)cluster_num() * kCores;
+  const unsigned long long total = rows * words;
+  for (unsigned long long idx = tid; idx < total; idx += nth) {
+    const unsigned long long row = idx / words;
+    const unsigned long long w = idx - row * words;
+    const unsigned long long iv = in[row * in_row_words + w];
+    unsigned long long rv = 0;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const unsigned short ie = (unsigned short)((iv >> (e * 16)) & 0xffffu);
+      const float x = Dt<kTag>::ToFloat((typename Dt<kTag>::Storage)ie);
+      const unsigned short re =
+          (unsigned short)Dt<kTag>::FromFloat(1.0f / (1.0f + FastExp(-x)));
+      rv |= (unsigned long long)re << (e * 16);
+    }
+    out[row * out_row_words + w] = rv;
+  }
+}
+
+void LaunchSigmoidRows(int tag, void* out, const void* in,
+                       unsigned long long rows, unsigned long long cols,
+                       long long in_row_stride, long long out_row_stride,
+                       void* stream) {
+  auto* s = static_cast<XPUStream>(stream);
+  const unsigned long long words = cols / 4;
+  const unsigned int grid = AdaptiveGrid(rows * words, kCores * 2);
+  if (tag == kTagF16) {
+    SigmoidRowsPackedKernel<kTagF16><<<grid, kCores, s>>>(
+        reinterpret_cast<unsigned long long*>(out),
+        reinterpret_cast<const unsigned long long*>(in), rows, words,
+        static_cast<unsigned long long>(in_row_stride / 4),
+        static_cast<unsigned long long>(out_row_stride / 4));
+  } else {
+    SigmoidRowsPackedKernel<kTagBF16><<<grid, kCores, s>>>(
+        reinterpret_cast<unsigned long long*>(out),
+        reinterpret_cast<const unsigned long long*>(in), rows, words,
+        static_cast<unsigned long long>(in_row_stride / 4),
+        static_cast<unsigned long long>(out_row_stride / 4));
+  }
+}
+
 }  // namespace kunlun_launch
 
 }  // namespace infini::ops

@@ -6,8 +6,22 @@
 
 #include "base/separate_table_rope.h"
 #include "native/kunlun/elementwise_common.h"
-#include "native/kunlun/launch2_declarations.h"
 #include "native/kunlun/runtime_.h"
+
+namespace infini::ops {
+namespace kunlun_launch {
+
+void LaunchRope(int tag, bool interleaved, void* out, const void* in,
+                const void* positions, const void* sin_table,
+                const void* cos_table, int half, long long x_stride_seq,
+                long long x_stride_head, long long y_stride_seq,
+                long long y_stride_head, unsigned long long seq,
+                unsigned long long heads, unsigned long long batch,
+                long long x_stride_batch, long long y_stride_batch,
+                bool batched_pos, void* stream);
+
+}  // namespace kunlun_launch
+}  // namespace infini::ops
 
 namespace infini::ops {
 
