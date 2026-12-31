@@ -493,10 +493,11 @@ if(WITH_METAX)
     target_sources(infiniops PRIVATE ${METAX_SOURCES})
 
     target_include_directories(infiniops PUBLIC "${MACA_PATH}/include")
-    target_link_libraries(infiniops PUBLIC 
-        ${MACA_RUNTIME_LIB} 
-        ${MACA_DNN_LIB} 
+    target_link_libraries(infiniops PUBLIC
+        ${MACA_RUNTIME_LIB}
+        ${MACA_DNN_LIB}
         ${MACA_BLAS_LIB}
+        ${MACA_MCTLASSEX_LIB}
     )
 
     list(APPEND DEVICE_LIST "metax")

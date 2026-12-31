@@ -26,6 +26,8 @@ struct MlaDecodeLaunch {
   std::ptrdiff_t v_block_stride, v_head_stride, v_slot_stride;
   std::ptrdiff_t o_batch_stride, o_head_stride;
   std::ptrdiff_t seqlens_stride;
+  float* workspace;
+  int num_splits;
 };
 
 void launch_mla_prefill(void* out, const void* q, const void* k_cache,

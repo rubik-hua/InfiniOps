@@ -56,6 +56,41 @@ void launch_mla_decode(void* out, const void* q, const void* k_cache,
         using TIndex = TypeMapType<Device::Type::kMetax, ListGet<1>(list_tag)>;
         constexpr int kHeadSize = ListGet<2>(list_tag);
         constexpr int kValueHeadSize = 512;
+        if (p.workspace != nullptr && p.num_splits > 0) {
+          dim3 grid(static_cast<unsigned>(p.num_heads),
+                    static_cast<unsigned>(p.num_seqs),
+                    static_cast<unsigned>(p.num_splits));
+          const bool share_kv =
+              k_cache == v_cache &&
+              p.k_block_stride == p.v_block_stride &&
+              p.k_head_stride == p.v_head_stride &&
+              p.k_slot_stride == p.v_slot_stride;
+          op::flash::cuda::FlashMlaDecodeMultiWarpKernel<TIndex, TData, kHeadSize,
+                                                         kValueHeadSize>
+              <<<grid, 256, 0, stream>>>(
+                  p.workspace,
+                  static_cast<const TData*>(q),
+                  static_cast<const TData*>(k_cache),
+                  static_cast<const TData*>(v_cache),
+                  static_cast<const TIndex*>(block_tables),
+                  static_cast<const TIndex*>(seqlens), p.num_heads,
+                  p.num_kv_heads, p.scale, p.max_num_blocks_per_seq,
+                  p.block_size, p.q_batch_stride, p.q_head_stride,
+                  p.k_block_stride, p.k_head_stride, p.k_slot_stride,
+                  p.v_block_stride, p.v_head_stride, p.v_slot_stride,
+                  p.block_table_batch_stride, p.seqlens_stride,
+                  p.num_splits, share_kv ? 1 : 0);
+          dim3 combine_grid(static_cast<unsigned>(p.num_heads),
+                            static_cast<unsigned>(p.num_seqs));
+          op::flash::cuda::FlashMlaDecodeCombineKernel<TIndex, TData,
+                                                       kValueHeadSize>
+              <<<combine_grid, 256, 0, stream>>>(
+                  static_cast<TData*>(out), p.workspace,
+                  static_cast<const TIndex*>(seqlens), p.num_heads,
+                  p.num_splits, p.o_batch_stride, p.o_head_stride,
+                  p.seqlens_stride);
+          return;
+        }
         dim3 grid(static_cast<unsigned>(p.num_heads),
                   static_cast<unsigned>(p.num_seqs));
         op::flash::cuda::FlashMlaDecodeWarpKernel<TIndex, TData, kHeadSize,

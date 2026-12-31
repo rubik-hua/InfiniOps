@@ -1,0 +1,157 @@
+#include <mcr/mc_runtime.h>
+
+#include <cstdint>
+#include <cstring>
+
+namespace {
+
+constexpr int kThreads = 512;
+
+__device__ __forceinline__ float bf16_to_float(unsigned short v) {
+  unsigned int u = static_cast<unsigned int>(v) << 16;
+  float f;
+  memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+__device__ __forceinline__ unsigned short float_to_bf16(float f) {
+  unsigned int u;
+  memcpy(&u, &f, sizeof(u));
+  u += 0x7fffu + ((u >> 16) & 1u);
+  return static_cast<unsigned short>(u >> 16);
+}
+
+__global__ void mla_decode_prep_kernel(
+    unsigned short* __restrict__ query_out,
+    unsigned short* __restrict__ kv_cache,
+    const unsigned short* __restrict__ q_latent,
+    const unsigned short* __restrict__ q_raw,
+    const unsigned short* __restrict__ qkv_raw,
+    const unsigned short* __restrict__ kv_weight,
+    const unsigned short* __restrict__ cos_sin_cache,
+    const int64_t* __restrict__ positions,
+    const int64_t* __restrict__ slot_mapping,
+    long long cache_block_stride, long long cache_slot_stride,
+    long long cache_block_size, int num_heads, int q_lora_rank,
+    int kv_lora_rank, int qk_rope_dim, int q_head_dim, int qkv_row_stride,
+    float eps, int is_neox) {
+  const int token = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int nt = static_cast<int>(blockDim.x);
+  const int total_dim = kv_lora_rank + qk_rope_dim;
+  const int embed_dim = qk_rope_dim / 2;
+  const unsigned short* qlat_row =
+      q_latent + static_cast<size_t>(token) * num_heads * kv_lora_rank;
+  const unsigned short* qraw_row =
+      q_raw + static_cast<size_t>(token) * num_heads * q_head_dim;
+  unsigned short* qout_row =
+      query_out + static_cast<size_t>(token) * num_heads * total_dim;
+
+  // 1. Copy q_latent into query_states[:512].
+  const int latent_elems = num_heads * kv_lora_rank;
+  for (int idx = tid; idx < latent_elems; idx += nt) {
+    const int h = idx / kv_lora_rank;
+    const int d = idx - h * kv_lora_rank;
+    qout_row[h * total_dim + d] = qlat_row[idx];
+  }
+
+  const int64_t position = positions[token];
+  const unsigned short* cache_row =
+      cos_sin_cache + position * static_cast<int64_t>(qk_rope_dim);
+
+  // 2. Apply RoPE to q_pe directly into query_states[512:576].
+  const int q_pairs = num_heads * embed_dim;
+  for (int idx = tid; idx < q_pairs; idx += nt) {
+    const int h = idx / embed_dim;
+    const int r = idx - h * embed_dim;
+    const int x_index = is_neox ? r : 2 * r;
+    const int y_index = is_neox ? embed_dim + r : 2 * r + 1;
+    const int cache_index = r;
+    const unsigned short* src =
+        qraw_row + h * q_head_dim + (q_head_dim - qk_rope_dim);
+    unsigned short* dst = qout_row + h * total_dim + kv_lora_rank;
+    const float c = bf16_to_float(cache_row[cache_index]);
+    const float s = bf16_to_float(cache_row[embed_dim + cache_index]);
+    const float x = bf16_to_float(src[x_index]);
+    const float y = bf16_to_float(src[y_index]);
+    dst[x_index] = float_to_bf16(x * c - y * s);
+    dst[y_index] = float_to_bf16(y * c + x * s);
+  }
+
+  // 3. RMSNorm of compressed KV (512 dims) + write to KV cache.
+  const unsigned short* kv_row =
+      qkv_raw + static_cast<size_t>(token) * qkv_row_stride + q_lora_rank;
+  __shared__ float s_sum[kThreads];
+  float local = 0.0f;
+  for (int d = tid; d < kv_lora_rank; d += nt) {
+    const float v = bf16_to_float(kv_row[d]);
+    local += v * v;
+  }
+  s_sum[tid] = local;
+  __syncthreads();
+  for (int stride = kThreads / 2; stride > 0; stride >>= 1) {
+    if (tid < stride) {
+      s_sum[tid] += s_sum[tid + stride];
+    }
+    __syncthreads();
+  }
+  const float rms = rsqrtf(s_sum[0] / static_cast<float>(kv_lora_rank) + eps);
+  __syncthreads();
+
+  const int64_t slot = slot_mapping[token];
+  if (slot >= 0) {
+    const int64_t block_idx = slot / cache_block_size;
+    const int64_t block_off = slot - block_idx * cache_block_size;
+    unsigned short* cache_dst =
+        kv_cache + block_idx * cache_block_stride + block_off * cache_slot_stride;
+    for (int d = tid; d < kv_lora_rank; d += nt) {
+      const float y =
+          bf16_to_float(kv_row[d]) * bf16_to_float(kv_weight[d]) * rms;
+      cache_dst[d] = float_to_bf16(y);
+    }
+    // K rope part from qkv_raw at q_lora_rank + kv_lora_rank.
+    const unsigned short* kpe =
+        qkv_raw + static_cast<size_t>(token) * qkv_row_stride + q_lora_rank +
+        kv_lora_rank;
+    for (int r = tid; r < embed_dim; r += nt) {
+      const int x_index = is_neox ? r : 2 * r;
+      const int y_index = is_neox ? embed_dim + r : 2 * r + 1;
+      const float c = bf16_to_float(cache_row[r]);
+      const float s = bf16_to_float(cache_row[embed_dim + r]);
+      const float x = bf16_to_float(kpe[x_index]);
+      const float y = bf16_to_float(kpe[y_index]);
+      cache_dst[kv_lora_rank + x_index] = float_to_bf16(x * c - y * s);
+      cache_dst[kv_lora_rank + y_index] = float_to_bf16(y * c + x * s);
+    }
+  }
+}
+
+}  // namespace
+
+extern "C" void infiniops_metax_mla_decode_prep_bf16(
+    void* query_out, void* kv_cache, const void* q_latent, const void* q_raw,
+    const void* qkv_raw, const void* kv_weight, const void* cos_sin_cache,
+    const void* positions, const void* slot_mapping,
+    long long cache_block_stride, long long cache_slot_stride,
+    long long cache_block_size, int num_tokens, int num_heads,
+    int q_lora_rank, int kv_lora_rank, int qk_rope_dim, int q_head_dim,
+    int qkv_row_stride, float eps, int is_neox, void* stream) {
+  if (num_tokens <= 0) {
+    return;
+  }
+  mcStream_t mc_stream = reinterpret_cast<mcStream_t>(stream);
+  mla_decode_prep_kernel<<<static_cast<unsigned>(num_tokens), kThreads, 0,
+                           mc_stream>>>(
+      reinterpret_cast<unsigned short*>(query_out),
+      reinterpret_cast<unsigned short*>(kv_cache),
+      reinterpret_cast<const unsigned short*>(q_latent),
+      reinterpret_cast<const unsigned short*>(q_raw),
+      reinterpret_cast<const unsigned short*>(qkv_raw),
+      reinterpret_cast<const unsigned short*>(kv_weight),
+      reinterpret_cast<const unsigned short*>(cos_sin_cache),
+      reinterpret_cast<const int64_t*>(positions),
+      reinterpret_cast<const int64_t*>(slot_mapping),
+      cache_block_stride, cache_slot_stride, cache_block_size, num_heads,
+      q_lora_rank, kv_lora_rank, qk_rope_dim, q_head_dim, qkv_row_stride, eps,
+      is_neox);
+}

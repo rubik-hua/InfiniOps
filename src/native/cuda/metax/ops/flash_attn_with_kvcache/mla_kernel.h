@@ -142,9 +142,13 @@ class Operator<FlashAttnWithKvcache, Device::Type::kMetax>
             window_size, out);
   }
 
-  // Graph callers must supply stable external workspace for the graph lifetime.
+  // Split-KV decode writes partial online-softmax states into this workspace.
+  // submit() allocates it before capture so device-graph replay keeps a fixed
+  // pointer for the graph's lifetime.
   bool capture_safe() const override { return true; }
-  std::size_t workspace_size_in_bytes() const override { return 0; }
+  std::size_t workspace_size_in_bytes() const override {
+    return workspace_bytes_;
+  }
 
  private:
   template <typename Lengths>
@@ -157,6 +161,7 @@ class Operator<FlashAttnWithKvcache, Device::Type::kMetax>
   }
   struct Impl;
   std::shared_ptr<Impl> impl_;
+  std::size_t workspace_bytes_{0};
   void prepare(const Tensor& q, Tensor k_cache, Tensor v_cache,
                const std::optional<Tensor>& lengths,
                const std::optional<Tensor>& blocks,

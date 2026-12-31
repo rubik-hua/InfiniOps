@@ -139,6 +139,262 @@ __global__ void FlashMlaDecodeWarpKernel(
   }
 }
 
+
+template <typename TIndex, typename TData, int kQkHeadSize, int kVHeadSize>
+__global__ void FlashMlaDecodeMultiWarpKernel(
+    float* __restrict__ workspace,
+    const TData* __restrict__ q,
+    const TData* __restrict__ k_cache,
+    const TData* __restrict__ v_cache,
+    const TIndex* __restrict__ block_tables,
+    const TIndex* __restrict__ seqlens,
+    std::size_t num_heads, std::size_t num_kv_heads, float scale,
+    std::size_t max_num_blocks_per_seq, std::size_t block_size,
+    std::ptrdiff_t q_batch_stride, std::ptrdiff_t q_head_stride,
+    std::ptrdiff_t k_cache_block_stride, std::ptrdiff_t k_cache_head_stride,
+    std::ptrdiff_t k_cache_slot_stride, std::ptrdiff_t v_cache_block_stride,
+    std::ptrdiff_t v_cache_head_stride, std::ptrdiff_t v_cache_slot_stride,
+    std::ptrdiff_t block_table_batch_stride, std::ptrdiff_t seqlens_stride,
+    int num_splits, int share_kv) {
+  constexpr int kWarps = 8;
+  constexpr int kThreads = kWarps * kWarpSize;
+  constexpr int kVec = 8;
+  constexpr int kQChunks = (kQkHeadSize + kVec - 1) / kVec;
+  constexpr int kQChunksPerLane = (kQChunks + kWarpSize - 1) / kWarpSize;
+  constexpr int kVChunks = kVHeadSize / kVec;
+  constexpr int kVChunksPerLane = kVChunks / kWarpSize;
+  constexpr int kVDimsPerLane = kVChunksPerLane * kVec;
+  constexpr int kWsStride = kVHeadSize + 2;
+  __shared__ float smem[kWarps][kWsStride];
+
+  const int tid = threadIdx.x;
+  const int warp = tid / kWarpSize;
+  const int lane = tid % kWarpSize;
+  const int head_idx = static_cast<int>(blockIdx.x);
+  const int seqidx = static_cast<int>(blockIdx.y);
+  const int split = static_cast<int>(blockIdx.z);
+  const int seqlen = static_cast<int>(seqlens[seqidx * seqlens_stride]);
+  const int page_block_size = static_cast<int>(block_size);
+  float* ws = workspace +
+              (static_cast<std::size_t>(seqidx) * num_heads * num_splits +
+               static_cast<std::size_t>(head_idx) * num_splits +
+               static_cast<std::size_t>(split)) * kWsStride;
+  const int chunk = (seqlen + num_splits - 1) / num_splits;
+  int tok_begin = split * chunk;
+  int tok_end = min(seqlen, tok_begin + chunk);
+  const int max_tokens_cap = static_cast<int>(max_num_blocks_per_seq * block_size);
+  if (tok_end > max_tokens_cap) tok_end = max_tokens_cap;
+  if (seqlen <= 0 || tok_begin >= tok_end) {
+    if (tid == 0) {
+      ws[0] = -FLT_MAX;
+      ws[1] = 0.0f;
+    }
+    return;
+  }
+  const int queries_per_kv = static_cast<int>(num_heads / num_kv_heads);
+  const int kv_head_idx = head_idx / queries_per_kv;
+  const TIndex* block_table = block_tables + seqidx * block_table_batch_stride;
+  const TData* qptr = q + seqidx * q_batch_stride + head_idx * q_head_stride;
+  float qreg[kQChunksPerLane * kVec];
+#pragma unroll
+  for (int i = 0; i < kQChunksPerLane * kVec; ++i) qreg[i] = 0.0f;
+#pragma unroll
+  for (int c = 0; c < kQChunksPerLane; ++c) {
+    const int chunk = lane + c * kWarpSize;
+    if (chunk < kQChunks) {
+      const uint4 raw = *reinterpret_cast<const uint4*>(qptr + chunk * kVec);
+      TData vals[kVec];
+      memcpy(vals, &raw, sizeof(raw));
+#pragma unroll
+      for (int j = 0; j < kVec; ++j) qreg[c * kVec + j] = static_cast<float>(vals[j]);
+    }
+  }
+  float acc[kVDimsPerLane];
+#pragma unroll
+  for (int i = 0; i < kVDimsPerLane; ++i) acc[i] = 0.0f;
+  float m = -FLT_MAX;
+  float l = 0.0f;
+  const float scale_log2 = scale * kLog2e;
+  for (int page_base = (tok_begin / page_block_size) * page_block_size;
+       page_base < tok_end; page_base += page_block_size) {
+    const int logical_block = page_base / page_block_size;
+    const int physical_block = static_cast<int>(block_table[logical_block]);
+    const TData* k_base = k_cache +
+                          physical_block * k_cache_block_stride +
+                          kv_head_idx * k_cache_head_stride;
+    const TData* v_base = v_cache +
+                          physical_block * v_cache_block_stride +
+                          kv_head_idx * v_cache_head_stride;
+    const int seg_begin = (tok_begin > page_base) ? tok_begin : page_base;
+    const int seg_end = min(tok_end, page_base + page_block_size);
+    for (int tok = seg_begin + warp; tok < seg_end; tok += kWarps) {
+      const int page_tok = tok - page_base;
+      const TData* k_ptr = k_base + page_tok * k_cache_slot_stride;
+      const TData* v_ptr = v_base + page_tok * k_cache_slot_stride;
+      float qk = 0.0f;
+      TData kval[kVChunksPerLane * kVec];
+#pragma unroll
+      for (int c = 0; c < kQChunksPerLane; ++c) {
+        const int chunk = lane + c * kWarpSize;
+        if (chunk < kQChunks) {
+          const uint4 raw = *reinterpret_cast<const uint4*>(k_ptr + chunk * kVec);
+          TData vals[kVec];
+          memcpy(vals, &raw, sizeof(raw));
+#pragma unroll
+          for (int j = 0; j < kVec; ++j) {
+            qk += qreg[c * kVec + j] * static_cast<float>(vals[j]);
+            if (c < kVChunksPerLane) kval[c * kVec + j] = vals[j];
+          }
+        }
+      }
+      qk = MlaWarpReduceSum(qk);
+      float alpha = 1.0f;
+      float beta = 0.0f;
+      if (lane == 0) {
+        const float score = qk * scale_log2;
+        const float m_new = fmaxf(m, score);
+        alpha = exp2f(m - m_new);
+        beta = exp2f(score - m_new);
+        l = l * alpha + beta;
+        m = m_new;
+      }
+      alpha = MlaWarpBroadcast(alpha, 0);
+      beta = MlaWarpBroadcast(beta, 0);
+#pragma unroll
+      for (int c = 0; c < kVChunksPerLane; ++c) {
+        if (share_kv) {
+#pragma unroll
+          for (int j = 0; j < kVec; ++j) {
+            acc[c * kVec + j] =
+                acc[c * kVec + j] * alpha +
+                beta * static_cast<float>(kval[c * kVec + j]);
+          }
+        } else {
+          const int chunk = lane + c * kWarpSize;
+          const uint4 raw = *reinterpret_cast<const uint4*>(v_ptr + chunk * kVec);
+          TData vals[kVec];
+          memcpy(vals, &raw, sizeof(raw));
+#pragma unroll
+          for (int j = 0; j < kVec; ++j) {
+            acc[c * kVec + j] =
+                acc[c * kVec + j] * alpha + beta * static_cast<float>(vals[j]);
+          }
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int c = 0; c < kVChunksPerLane; ++c) {
+    const int chunk = lane + c * kWarpSize;
+#pragma unroll
+    for (int j = 0; j < kVec; ++j) {
+      smem[warp][2 + chunk * kVec + j] = acc[c * kVec + j];
+    }
+  }
+  if (lane == 0) {
+    smem[warp][0] = (l > 0.0f) ? m : -FLT_MAX;
+    smem[warp][1] = l;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float m_final = -FLT_MAX;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+      if (smem[w][1] > 0.0f) m_final = fmaxf(m_final, smem[w][0]);
+    }
+    float l_final = 0.0f;
+    float out_acc[kVDimsPerLane];
+#pragma unroll
+    for (int i = 0; i < kVDimsPerLane; ++i) out_acc[i] = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+      const float lw = smem[w][1];
+      if (lw <= 0.0f) continue;
+      const float a = exp2f(smem[w][0] - m_final);
+      l_final += lw * a;
+#pragma unroll
+      for (int c = 0; c < kVChunksPerLane; ++c) {
+        const int chunk = lane + c * kWarpSize;
+#pragma unroll
+        for (int j = 0; j < kVec; ++j) {
+          out_acc[c * kVec + j] +=
+              smem[w][2 + chunk * kVec + j] * a;
+        }
+      }
+    }
+    if (lane == 0) {
+      ws[0] = (l_final > 0.0f) ? m_final : -FLT_MAX;
+      ws[1] = l_final;
+    }
+#pragma unroll
+    for (int c = 0; c < kVChunksPerLane; ++c) {
+      const int chunk = lane + c * kWarpSize;
+#pragma unroll
+      for (int j = 0; j < kVec; ++j) {
+        ws[2 + chunk * kVec + j] = out_acc[c * kVec + j];
+      }
+    }
+  }
+}
+
+
+template <typename TIndex, typename TData, int kVHeadSize>
+__global__ void FlashMlaDecodeCombineKernel(
+    TData* __restrict__ out,
+    const float* __restrict__ workspace,
+    const TIndex* __restrict__ seqlens,
+    std::size_t num_heads, int num_splits,
+    std::ptrdiff_t o_batch_stride, std::ptrdiff_t o_head_stride,
+    std::ptrdiff_t seqlens_stride) {
+  constexpr int kThreads = 256;
+  constexpr int kVDimsPerThread = (kVHeadSize + kThreads - 1) / kThreads; // 2
+  constexpr int kWsStride = kVHeadSize + 2;
+  const int head_idx = static_cast<int>(blockIdx.x);
+  const int seqidx = static_cast<int>(blockIdx.y);
+  const int tid = threadIdx.x;
+  const int seqlen = static_cast<int>(seqlens[seqidx * seqlens_stride]);
+  TData* outptr = out + seqidx * o_batch_stride + head_idx * o_head_stride;
+  if (seqlen <= 0) {
+#pragma unroll
+    for (int i = 0; i < kVDimsPerThread; ++i) {
+      const int dim = tid + i * kThreads;
+      if (dim < kVHeadSize) outptr[dim] = static_cast<TData>(0.0f);
+    }
+    return;
+  }
+  const float* base = workspace +
+                      (static_cast<std::size_t>(seqidx) * num_heads * num_splits +
+                       static_cast<std::size_t>(head_idx) * num_splits) * kWsStride;
+  float m_final = -FLT_MAX;
+  for (int s = 0; s < num_splits; ++s) {
+    const float* ws = base + static_cast<std::size_t>(s) * kWsStride;
+    const float l = ws[1];
+    if (l > 0.0f) m_final = fmaxf(m_final, ws[0]);
+  }
+  float l_final = 0.0f;
+  float acc[kVDimsPerThread];
+#pragma unroll
+  for (int i = 0; i < kVDimsPerThread; ++i) acc[i] = 0.0f;
+  for (int s = 0; s < num_splits; ++s) {
+    const float* ws = base + static_cast<std::size_t>(s) * kWsStride;
+    const float l = ws[1];
+    if (l <= 0.0f) continue;
+    const float alpha = exp2f(ws[0] - m_final);
+    l_final += l * alpha;
+#pragma unroll
+    for (int i = 0; i < kVDimsPerThread; ++i) {
+      const int dim = tid + i * kThreads;
+      if (dim < kVHeadSize) acc[i] += ws[2 + dim] * alpha;
+    }
+  }
+  const float inv_l = 1.0f / (l_final + 1e-6f);
+#pragma unroll
+  for (int i = 0; i < kVDimsPerThread; ++i) {
+    const int dim = tid + i * kThreads;
+    if (dim < kVHeadSize) outptr[dim] = static_cast<TData>(acc[i] * inv_l);
+  }
+}
+
 // Prefill: packed variable-length queries over a paged latent KV cache.
 // cu_seqlens_q carries per-sequence query token offsets and cu_seqlens_k
 // the cumulative KV lengths (query included), matching the base interface.

@@ -593,6 +593,7 @@ if(WITH_METAX)
     find_library(MACA_RUNTIME_LIB NAMES mcruntime HINTS "${MACA_PATH}/lib" REQUIRED)
     find_library(MACA_DNN_LIB     NAMES mcdnn     HINTS "${MACA_PATH}/lib" REQUIRED)
     find_library(MACA_BLAS_LIB    NAMES mcblas    HINTS "${MACA_PATH}/lib" REQUIRED)
+    find_library(MACA_MCTLASSEX_LIB NAMES mctlassEx HINTS "${MACA_PATH}/lib" REQUIRED)
 endif()
 
 if(WITH_MARS)

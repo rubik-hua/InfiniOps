@@ -1,5 +1,6 @@
 #include "mla_kernel.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include "native/cuda/metax/ops/common/flash_mla_launch.h"
@@ -45,6 +46,12 @@ void Operator<FlashAttnWithKvcache, Device::Type::kMetax>::prepare(
   p.o_batch_stride = out_strides_[0];
   p.o_head_stride = out_strides_[2];
   p.seqlens_stride = lengths ? lengths->stride(0) : 0;
+  p.num_splits = static_cast<int>(
+      std::min<std::size_t>(std::max<std::size_t>(blocks->size(1), 1), 16));
+  p.workspace = nullptr;
+  const std::size_t splits = static_cast<std::size_t>(p.num_splits);
+  workspace_bytes_ =
+      p.num_seqs * p.num_heads * splits * (512 + 2) * sizeof(float);
   impl_ = std::move(state);
 }
 
@@ -75,9 +82,11 @@ void Operator<FlashAttnWithKvcache, Device::Type::kMetax>::execute(
         "native MLA KV Attention prepared metadata changed");
   auto stream = static_cast<Runtime<Device::Type::kMetax>::Stream>(
       stream_ ? stream_ : nullptr);
+  native_flash_mla::MlaDecodeLaunch params = impl_->params;
+  params.workspace = static_cast<float*>(workspace_);
   native_flash_mla::launch_mla_decode(
       out.data(), q.data(), k_cache.data(), v_cache.data(), blocks->data(),
-      lengths->data(), q_dtype_, block_table_dtype_, impl_->params, stream);
+      lengths->data(), q_dtype_, block_table_dtype_, params, stream);
 }
 
 }  // namespace infini::ops

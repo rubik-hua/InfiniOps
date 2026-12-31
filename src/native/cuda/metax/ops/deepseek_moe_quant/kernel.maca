@@ -1,0 +1,547 @@
+#ifndef INFINI_OPS_METAX_DEEPSEEK_MOE_QUANT_KERNEL_MACA_
+#define INFINI_OPS_METAX_DEEPSEEK_MOE_QUANT_KERNEL_MACA_
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+#include <mctlassEx/mctlassEx.h>
+
+#include "native/cuda/metax/ops/deepseek_moe_quant/kernel.cuh"
+
+namespace infini::ops {
+namespace metax_deepseek_moe_quant_detail {
+namespace {
+
+inline void CheckMctlass(mctlassExStatus status, const char* what) {
+  if (status != MCTLASS_EX_STATUS_SUCCESS) {
+    throw std::runtime_error(std::string("MetaX DeepseekMoeQuant ") + what +
+                             " failed with status " +
+                             std::to_string(static_cast<int>(status)));
+  }
+}
+
+inline void CheckMc(mcError_t status, const char* what) {
+  if (status != mcSuccess) {
+    throw std::runtime_error(std::string("MetaX DeepseekMoeQuant ") + what +
+                             " failed: " + std::to_string(int(status)));
+  }
+}
+
+mctlassExHandle_t GetHandle() {
+  thread_local mctlassExHandle_t handle = []() {
+    mctlassExHandle_t h = nullptr;
+    CheckMctlass(mctlassExHandleCreate(&h), "handle creation");
+    return h;
+  }();
+  return handle;
+}
+
+struct Layouts {
+  mctlassExMatrixLayout_t a = nullptr;
+  mctlassExMatrixLayout_t b = nullptr;
+  mctlassExMatrixLayout_t c = nullptr;
+  ~Layouts() {
+    if (a) mctlassExMatrixLayoutDestroy(a);
+    if (b) mctlassExMatrixLayoutDestroy(b);
+    if (c) mctlassExMatrixLayoutDestroy(c);
+  }
+};
+
+struct Desc {
+  mctlassExDesc_t p = nullptr;
+  ~Desc() {
+    if (p) mctlassExDestroyDesc(p);
+  }
+};
+
+struct FuseDesc {
+  mctlassExFuseMoeDesc_t p = nullptr;
+  ~FuseDesc() {
+    if (p) mctlassExFuseMoeDescDestroy(p);
+  }
+};
+
+void SetupLayouts(Layouts& l, size_t m, size_t k, size_t n,
+                  size_t num_experts) {
+  CheckMctlass(mctlassExMatrixLayoutCreate(
+                   &l.a, MCTLASS_EX_DATATYPE_INT8, m, k,
+                   static_cast<int64_t>(k)),
+               "layout A");
+  CheckMctlass(mctlassExMatrixLayoutCreate(
+                   &l.b, MCTLASS_EX_DATATYPE_INT8, k, n,
+                   static_cast<int64_t>(k)),
+               "layout B");
+  CheckMctlass(mctlassExMatrixLayoutCreate(
+                   &l.c, MCTLASS_EX_DATATYPE_BF16, m, n,
+                   static_cast<int64_t>(n)),
+               "layout C");
+  const int row_major = MCTLASS_EX_ORDER_ROW_MAJOR;
+  const int col_major = MCTLASS_EX_ORDER_COLUMN_MAJOR;
+  CheckMctlass(mctlassExMatrixLayoutSetAttribute(
+                   l.a, MCTLASS_EX_MATRIX_LAYOUT_ORDER, &row_major,
+                   sizeof(row_major)),
+               "layout A order");
+  CheckMctlass(mctlassExMatrixLayoutSetAttribute(
+                   l.b, MCTLASS_EX_MATRIX_LAYOUT_ORDER, &col_major,
+                   sizeof(col_major)),
+               "layout B order");
+  CheckMctlass(mctlassExMatrixLayoutSetAttribute(
+                   l.c, MCTLASS_EX_MATRIX_LAYOUT_ORDER, &row_major,
+                   sizeof(row_major)),
+               "layout C order");
+  const int64_t batch_a = 1;
+  const int64_t batch_b = static_cast<int64_t>(num_experts);
+  const int64_t batch_c = 1;
+  CheckMctlass(mctlassExMatrixLayoutSetAttribute(
+                   l.a, MCTLASS_EX_MATRIX_LAYOUT_BATCH_COUNT, &batch_a,
+                   sizeof(batch_a)),
+               "layout A batch");
+  CheckMctlass(mctlassExMatrixLayoutSetAttribute(
+                   l.b, MCTLASS_EX_MATRIX_LAYOUT_BATCH_COUNT, &batch_b,
+                   sizeof(batch_b)),
+               "layout B batch");
+  CheckMctlass(mctlassExMatrixLayoutSetAttribute(
+                   l.c, MCTLASS_EX_MATRIX_LAYOUT_BATCH_COUNT, &batch_c,
+                   sizeof(batch_c)),
+               "layout C batch");
+}
+
+void SetupDesc(Desc& d, const void* scale_a, const void* scale_b,
+               bool mul_weight) {
+  CheckMctlass(mctlassExCreateDesc(&d.p), "descriptor creation");
+  const int compute_type = static_cast<int>(MCTLASS_EX_DATATYPE_FP32);
+  const int scale_type = static_cast<int>(MCTLASS_EX_DATATYPE_FP32);
+  const int epilogue_type =
+      static_cast<int>(MCTLASS_EX_EPILOGUE_TYPE_AvBv);
+  CheckMctlass(mctlassExDescSetAttribute(
+                   d.p, MCTLASS_EX_DESC_COMPUTE_TYPE, &compute_type,
+                   sizeof(compute_type)),
+               "compute type");
+  CheckMctlass(mctlassExDescSetAttribute(
+                   d.p, MCTLASS_EX_DESC_EPILOGUE_TYPE, &epilogue_type,
+                   sizeof(epilogue_type)),
+               "epilogue type");
+  CheckMctlass(mctlassExDescSetAttribute(
+                   d.p, MCTLASS_EX_DESC_MUL_WEIGHT, &mul_weight,
+                   sizeof(mul_weight)),
+               "mul weight");
+  const void* a_ptr = scale_a;
+  const void* b_ptr = scale_b;
+  CheckMctlass(mctlassExDescSetAttribute(
+                   d.p, MCTLASS_EX_DESC_A_SCALE_POINTER, &a_ptr,
+                   sizeof(a_ptr)),
+               "A scale pointer");
+  CheckMctlass(mctlassExDescSetAttribute(
+                   d.p, MCTLASS_EX_DESC_A_SCALE_TYPE, &scale_type,
+                   sizeof(scale_type)),
+               "A scale type");
+  CheckMctlass(mctlassExDescSetAttribute(
+                   d.p, MCTLASS_EX_DESC_B_SCALE_POINTER, &b_ptr,
+                   sizeof(b_ptr)),
+               "B scale pointer");
+  CheckMctlass(mctlassExDescSetAttribute(
+                   d.p, MCTLASS_EX_DESC_B_SCALE_TYPE, &scale_type,
+                   sizeof(scale_type)),
+               "B scale type");
+}
+
+// ---------------------------------------------------------------------------
+// Device kernels
+// ---------------------------------------------------------------------------
+
+// Single-block routing metadata builder: counts, prefix/padding, and scatter
+// all in one kernel launch.  Prefix across experts is parallelized over
+// threads (supports num_experts <= 1024).
+__global__ void BuildRoutingKernel(const int* __restrict__ ids, int routes,
+                                   int num_experts, int blocksize_m,
+                                   int* __restrict__ counts,
+                                   int* __restrict__ positions,
+                                   int* __restrict__ padded_start,
+                                   int* __restrict__ ntpp,
+                                   int* __restrict__ token_ids,
+                                   int* __restrict__ expert_ids) {
+  const int tid = threadIdx.x;
+  const int nt = blockDim.x;
+  __shared__ int s_nb[1024];
+  __shared__ int s_pad_inc[1024];
+  __shared__ int s_grid_inc[1024];
+  for (int i = tid; i <= num_experts; i += nt) {
+    counts[i] = 0;
+    positions[i] = 0;
+  }
+  __syncthreads();
+  for (int r = tid; r < routes; r += nt) {
+    const int e = ids[r];
+    if (e >= 0 && e < num_experts) {
+      atomicAdd(counts + e, 1);
+    }
+  }
+  __threadfence();
+  __syncthreads();
+  int nb = 0;
+  if (tid < num_experts) {
+    const int c = counts[tid];
+    nb = (c > 0) ? (c + blocksize_m - 1) / blocksize_m : 0;
+  }
+  s_nb[tid] = nb;
+  s_pad_inc[tid] = nb * blocksize_m;
+  s_grid_inc[tid] = nb;
+  __syncthreads();
+  for (int off = 1; off < nt; off <<= 1) {
+    int pv = 0;
+    int gv = 0;
+    if (tid >= off) {
+      pv = s_pad_inc[tid - off];
+      gv = s_grid_inc[tid - off];
+    }
+    __syncthreads();
+    s_pad_inc[tid] += pv;
+    s_grid_inc[tid] += gv;
+    __syncthreads();
+  }
+  const int padded_begin = (tid == 0) ? 0 : s_pad_inc[tid - 1];
+  const int grid_begin = (tid == 0) ? 0 : s_grid_inc[tid - 1];
+  if (tid < num_experts) {
+    padded_start[tid] = padded_begin;
+    for (int b = 0; b < s_nb[tid]; ++b) {
+      expert_ids[grid_begin + b] = tid;
+    }
+  }
+  const int total_rows = s_pad_inc[nt - 1];
+  if (tid == 0) {
+    ntpp[0] = total_rows;
+  }
+  for (int i = tid; i < total_rows; i += nt) {
+    token_ids[i] = routes;
+  }
+  __threadfence();
+  __syncthreads();
+  for (int r = tid; r < routes; r += nt) {
+    const int e = ids[r];
+    if (e >= 0 && e < num_experts) {
+      const int pos = atomicAdd(positions + e, 1);
+      token_ids[padded_start[e] + pos] = r;
+    }
+  }
+}
+
+template <int BLOCK>
+__device__ float BlockMax(float value, float* shared) {
+  const int tid = threadIdx.x;
+  shared[tid] = value;
+  __syncthreads();
+  for (int stride = BLOCK / 2; stride > 0; stride >>= 1) {
+    if (tid < stride) {
+      shared[tid] = fmaxf(shared[tid], shared[tid + stride]);
+    }
+    __syncthreads();
+  }
+  return shared[0];
+}
+
+// Per-token symmetric int8 quantization of hidden [rows, cols].
+__global__ void QuantHiddenKernel(const __nv_bfloat16* x, std::int8_t* q,
+                                  float* scales, int rows, int cols) {
+  const int row = blockIdx.x;
+  if (row >= rows) {
+    return;
+  }
+  __shared__ float smem[1024];
+  const int tid = threadIdx.x;
+  const int nt = blockDim.x;
+  float local = 0.0f;
+  const __nv_bfloat16* xr = x + static_cast<size_t>(row) * cols;
+  std::int8_t* qr = q + static_cast<size_t>(row) * cols;
+  for (int c = tid; c < cols; c += nt) {
+    const float v = static_cast<float>(xr[c]);
+    local = fmaxf(local, fabsf(v));
+  }
+  smem[tid] = local;
+  __syncthreads();
+  for (int stride = nt / 2; stride > 0; stride >>= 1) {
+    if (tid < stride) {
+      smem[tid] = fmaxf(smem[tid], smem[tid + stride]);
+    }
+    __syncthreads();
+  }
+  const float amax = smem[0];
+  const float scale = fmaxf(amax / 127.0f, 1e-8f);
+  if (tid == 0) {
+    scales[row] = scale;
+  }
+  const float inv = 1.0f / scale;
+  for (int c = tid; c < cols; c += nt) {
+    const float v = static_cast<float>(xr[c]) * inv;
+    const float rounded = floorf(fabsf(v) + 0.5f);
+    int qv = v >= 0.0f ? static_cast<int>(rounded)
+                       : -static_cast<int>(rounded);
+    qv = qv > 127 ? 127 : (qv < -127 ? -127 : qv);
+    qr[c] = static_cast<std::int8_t>(qv);
+  }
+}
+
+// Fused SiLU(gate) * up and per-row int8 quantization:
+// gateup [rows, 2*inter] -> q [rows, inter] int8 + scales [rows] float32.
+__global__ void SwigluQuantKernel(const __nv_bfloat16* gateup, std::int8_t* q,
+                                  float* scales, int rows, int inter) {
+  const int row = blockIdx.x;
+  if (row >= rows) {
+    return;
+  }
+  __shared__ float smem[kThreads];
+  const int tid = threadIdx.x;
+  const size_t base = static_cast<size_t>(row) * (2 * inter);
+  float local = 0.0f;
+  if (inter <= kThreads) {
+    float y = 0.0f;
+    if (tid < inter) {
+      const float g = static_cast<float>(gateup[base + tid]);
+      const float u = static_cast<float>(gateup[base + inter + tid]);
+      y = (g / (1.0f + expf(-g))) * u;
+      local = fabsf(y);
+    }
+    const float amax = BlockMax<kThreads>(local, smem);
+    const float scale = fmaxf(amax / 127.0f, 1e-8f);
+    if (tid == 0) {
+      scales[row] = scale;
+    }
+    if (tid < inter) {
+      const float qf = y / scale;
+      const float rounded = floorf(fabsf(qf) + 0.5f);
+      int qv = qf >= 0.0f ? static_cast<int>(rounded)
+                          : -static_cast<int>(rounded);
+      qv = qv > 127 ? 127 : (qv < -127 ? -127 : qv);
+      q[static_cast<size_t>(row) * inter + tid] = static_cast<std::int8_t>(qv);
+    }
+    return;
+  }
+  for (int c = tid; c < inter; c += kThreads) {
+    const float g = static_cast<float>(gateup[base + c]);
+    const float u = static_cast<float>(gateup[base + inter + c]);
+    const float y = (g / (1.0f + expf(-g))) * u;
+    local = fmaxf(local, fabsf(y));
+  }
+  const float amax = BlockMax<kThreads>(local, smem);
+  const float scale = fmaxf(amax / 127.0f, 1e-8f);
+  if (tid == 0) {
+    scales[row] = scale;
+  }
+  const float inv = 1.0f / scale;
+  for (int c = tid; c < inter; c += kThreads) {
+    const float g = static_cast<float>(gateup[base + c]);
+    const float u = static_cast<float>(gateup[base + inter + c]);
+    const float y = ((g / (1.0f + expf(-g))) * u) * inv;
+    const float rounded = floorf(fabsf(y) + 0.5f);
+    int qv = y >= 0.0f ? static_cast<int>(rounded)
+                       : -static_cast<int>(rounded);
+    qv = qv > 127 ? 127 : (qv < -127 ? -127 : qv);
+    q[static_cast<size_t>(row) * inter + c] = static_cast<std::int8_t>(qv);
+  }
+}
+
+// Sum the top-k routed rows. Stage-2 applies the routing weight in the GEMM
+// epilogue (mul_routed_weight=true), so this is an unweighted sum.
+__global__ void FinalizeKernel(__nv_bfloat16* out,
+                               const __nv_bfloat16* routes_out, int ntokens,
+                               int hidden, int topk) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int total = ntokens * hidden;
+  if (idx >= total) {
+    return;
+  }
+  const int token = idx / hidden;
+  const int h = idx - token * hidden;
+  float acc = 0.0f;
+  for (int k = 0; k < topk; ++k) {
+    acc += static_cast<float>(
+        routes_out[static_cast<size_t>(token * topk + k) * hidden + h]);
+  }
+  out[idx] = static_cast<__nv_bfloat16>(acc);
+}
+
+void LaunchRouting(const WorkspaceLayout& layout, std::uint8_t* base,
+                   const void* ids, size_t routes, size_t num_experts,
+                   int blocksize_m, int* token_ids, int* expert_ids,
+                   mcStream_t stream) {
+  auto* counts =
+      reinterpret_cast<int*>(base + layout.counts);
+  auto* positions =
+      reinterpret_cast<int*>(base + layout.positions);
+  auto* padded_start =
+      reinterpret_cast<int*>(base + layout.padded_start);
+  auto* ntpp = reinterpret_cast<int*>(base + layout.ntpp);
+  if (num_experts > 1024) {
+    throw std::runtime_error("MetaX DeepseekMoeQuant supports at most 1024 experts");
+  }
+  const int routing_threads = (num_experts <= 512) ? 512 : 1024;
+  BuildRoutingKernel<<<1, routing_threads, 0, stream>>>(
+      static_cast<const int*>(ids), static_cast<int>(routes),
+      static_cast<int>(num_experts), blocksize_m, counts, positions,
+      padded_start, ntpp, token_ids, expert_ids);
+}
+
+}  // namespace
+
+WorkspaceLease::WorkspaceLease(void* external, std::size_t available,
+                               std::size_t required,
+                               Runtime<Device::Type::kMetax>::Stream stream)
+    : data_{external}, stream_{stream} {
+  if (external || available) {
+    if (!external || available < required) {
+      throw std::invalid_argument(
+          "MetaX DeepseekMoeQuant workspace is missing or too small");
+    }
+    if (reinterpret_cast<std::uintptr_t>(external) % 256) {
+      throw std::invalid_argument(
+          "MetaX DeepseekMoeQuant workspace is not 256-byte aligned");
+    }
+    return;
+  }
+  CheckMc(Runtime<Device::Type::kMetax>::MallocAsync(&data_, required,
+                                                     stream),
+          "workspace MallocAsync");
+  owned_ = true;
+}
+
+WorkspaceLease::~WorkspaceLease() {
+  if (!owned_) {
+    return;
+  }
+  if (Runtime<Device::Type::kMetax>::FreeAsync(data_, stream_) == mcSuccess) {
+    return;
+  }
+  if (Runtime<Device::Type::kMetax>::StreamSynchronize(stream_) == mcSuccess) {
+    Runtime<Device::Type::kMetax>::Free(data_);
+    return;
+  }
+  Runtime<Device::Type::kMetax>::Free(data_);
+}
+
+void RunDeepseekMoeQuant(std::uint8_t* base, const WorkspaceLayout& layout,
+                         size_t ntokens, size_t hidden_size, size_t topk,
+                         size_t intermediate_size, size_t num_experts,
+                         void* output, const void* hidden, const void* ids,
+                         const void* weights, const void* w13,
+                         const void* w13_scale, const void* w2,
+                         const void* w2_scale,
+                         Runtime<Device::Type::kMetax>::Stream stream) {
+  const size_t routes = ntokens * topk;
+  const size_t inter = intermediate_size;
+  const size_t experts = num_experts;
+  const size_t n13 = 2 * inter;
+  auto* a1_q = reinterpret_cast<std::int8_t*>(base + layout.a1_q);
+  auto* a1_scale = reinterpret_cast<float*>(base + layout.a1_scale);
+  auto* gateup = reinterpret_cast<__nv_bfloat16*>(base + layout.gateup);
+  auto* q2 = reinterpret_cast<std::int8_t*>(base + layout.q2);
+  auto* s2 = reinterpret_cast<float*>(base + layout.s2);
+  auto* out_routes =
+      reinterpret_cast<__nv_bfloat16*>(base + layout.out_routes);
+  auto* token_ids = reinterpret_cast<int*>(base + layout.token_ids1);
+  auto* expert_ids = reinterpret_cast<int*>(base + layout.expert_ids1);
+  auto* ntpp = reinterpret_cast<int*>(base + layout.ntpp);
+
+  const auto handle = GetHandle();
+
+  // Build stage-1 GEMM layouts and descriptor; ask mctlassEx for the tile
+  // blocksize used by the routing metadata.
+  Layouts l1;
+  SetupLayouts(l1, ntokens, hidden_size, n13, experts);
+  Desc d1;
+  SetupDesc(d1, base + layout.a1_scale, w13_scale, /*mul_weight=*/false);
+  mctlassExFuseMoeGemmAlgo_t algo1 = MCTLASS_EX_FUSE_MOE_ALGO_DEFAULT;
+  int blocksize1 = 16;
+  CheckMctlass(mctlassExFuseMoeGemmGetBlocksizeM(
+                   handle, d1.p, l1.a, l1.b, l1.c,
+                   static_cast<int>(topk), &algo1, &blocksize1),
+               "stage1 get blocksize M");
+  if (blocksize1 <= 0) {
+    throw std::runtime_error(
+        "MetaX DeepseekMoeQuant stage1 returned invalid blocksize M");
+  }
+
+  // Stage-2 layouts and descriptor; blocksize may differ from stage 1.
+  Layouts l2;
+  SetupLayouts(l2, routes, inter, hidden_size, experts);
+  Desc d2;
+  SetupDesc(d2, base + layout.s2, w2_scale, /*mul_weight=*/true);
+  mctlassExFuseMoeGemmAlgo_t algo2 = MCTLASS_EX_FUSE_MOE_ALGO_DEFAULT;
+  int blocksize2 = 16;
+  CheckMctlass(mctlassExFuseMoeGemmGetBlocksizeM(
+                   handle, d2.p, l2.a, l2.b, l2.c, /*topk=*/1, &algo2,
+                   &blocksize2),
+               "stage2 get blocksize M");
+  if (blocksize2 <= 0) {
+    throw std::runtime_error(
+        "MetaX DeepseekMoeQuant stage2 returned invalid blocksize M");
+  }
+
+  // 1. Per-token int8 quantization of hidden states.
+  QuantHiddenKernel<<<static_cast<unsigned>(ntokens), 1024, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(hidden), a1_q, a1_scale,
+      static_cast<int>(ntokens), static_cast<int>(hidden_size));
+
+  // 2. Routing metadata for stage 1 (batch = ntokens, topk = topk).
+  LaunchRouting(layout, base, ids, routes, experts, blocksize1, token_ids,
+                expert_ids, stream);
+
+  // The routing metadata only needs an upper bound on the padded row count,
+  // not the full workspace capacity: each active expert adds at most
+  // (blocksize_m - 1) padding rows and there are at most min(E, routes)
+  // active experts.  Passing the workspace-sized upper bound makes the
+  // fused MoE kernel iterate over a huge empty token-id range per call.
+  const size_t active_bound = std::min(experts, routes);
+  const int em_cap1 = static_cast<int>(std::min<size_t>(
+      layout.max_em,
+      routes + active_bound * static_cast<size_t>(blocksize1 > 0 ? blocksize1 - 1 : 0)));
+  FuseDesc f1;
+  CheckMctlass(mctlassExFuseMoeDescCreate(
+                   &f1.p, weights, token_ids, expert_ids, ntpp, em_cap1,
+                   static_cast<int>(topk), /*mul_weight=*/false),
+               "stage1 fuse desc");
+  CheckMctlass(mctlassExFuseMoeGemmBasic(
+                   handle, d1.p, a1_q, l1.a, w13, l1.b, gateup, l1.c, f1.p,
+                   &algo1, nullptr, 0,
+                   static_cast<mcStream_t>(stream)),
+               "stage1 gemm");
+
+  // 3. SwiGLU + per-route int8 quantization.
+  SwigluQuantKernel<<<static_cast<unsigned>(routes), kThreads, 0, stream>>>(
+      gateup, q2, s2, static_cast<int>(routes), static_cast<int>(inter));
+
+  // 4. Routing metadata for stage 2 (batch = routes, topk = 1). Reuse the
+  // same buffers when both stages share a blocksize; otherwise regenerate
+  // them on the same stream (ordered after stage 1 has consumed them).
+  if (blocksize2 != blocksize1) {
+    LaunchRouting(layout, base, ids, routes, experts, blocksize2, token_ids,
+                  expert_ids, stream);
+  }
+  const int em_cap2 = static_cast<int>(std::min<size_t>(
+      layout.max_em,
+      routes + active_bound * static_cast<size_t>(blocksize2 > 0 ? blocksize2 - 1 : 0)));
+  FuseDesc f2;
+  CheckMctlass(mctlassExFuseMoeDescCreate(
+                   &f2.p, weights, token_ids, expert_ids, ntpp, em_cap2,
+                   /*topk=*/1, /*mul_weight=*/true),
+               "stage2 fuse desc");
+  CheckMctlass(mctlassExFuseMoeGemmBasic(
+                   handle, d2.p, q2, l2.a, w2, l2.b, out_routes, l2.c, f2.p,
+                   &algo2, nullptr, 0,
+                   static_cast<mcStream_t>(stream)),
+               "stage2 gemm");
+
+  // 5. Sum the top-k routed contributions into the token output.
+  const size_t total = ntokens * hidden_size;
+  FinalizeKernel<<<static_cast<unsigned>((total + kThreads - 1) / kThreads),
+                   kThreads, 0, stream>>>(
+      static_cast<__nv_bfloat16*>(output), out_routes,
+      static_cast<int>(ntokens), static_cast<int>(hidden_size),
+      static_cast<int>(topk));
+}
+
+}  // namespace metax_deepseek_moe_quant_detail
+}  // namespace infini::ops
+
+#endif  // INFINI_OPS_METAX_DEEPSEEK_MOE_QUANT_KERNEL_MACA_
